@@ -15,7 +15,10 @@ limitations under the License.
 **************************************************************************/
 
 #include "jungle_test_common.h"
+#include "fileops_posix.h"
+#include "mutable_table_mgr.h"
 
+#include <memory>
 #include <numeric>
 #include <random>
 #include <set>
@@ -577,6 +580,92 @@ int get_by_prefix_many_tables_test() {
     return 0;
 }
 
+int get_nearest_on_reopened_overlapping_tables_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(TestSuite::mkdir(filename));
+
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.numL0Partitions = 1;
+    config.nextLevelExtension = true;
+    jungle::FileOpsPosix file_ops;
+    jungle::TableMgrOptions options;
+    options.path = filename;
+    options.fOps = &file_ops;
+    options.dbConfig = &config;
+
+    // Construct the on-disk shape the manifest supports after an interrupted
+    // table merge. Reopening detects the overlap between the two ranges.
+    class OverlappingTables : public jungle::MutableTableMgr {
+    public:
+        OverlappingTables() : MutableTableMgr(nullptr) {}
+
+        int create(const jungle::TableMgrOptions& opt) {
+            CHK_Z(init(opt));
+            CHK_Z(mani->extendLevel());
+            CHK_Z(add("a", "e", 1));
+            CHK_Z(add("d", "f", 3));
+            CHK_Z(storeManifest());
+            return 0;
+        }
+
+    private:
+        int add(const char* first, const char* second, uint64_t sequence) {
+            jungle::TableFile* file = nullptr;
+            CHK_Z(createNewTableFile(1, file, jungle::TableFileOptions{}));
+            std::unique_ptr<jungle::TableFile> table(file);
+            jungle::Record a;
+            jungle::Record b;
+            a.kv.key = a.kv.value = jungle::SizedBuf(first);
+            b.kv.key = b.kv.value = jungle::SizedBuf(second);
+            a.seqNum = sequence;
+            b.seqNum = sequence + 1;
+            std::list<jungle::Record*> records{&a, &b};
+            std::list<uint64_t> checkpoints;
+            CHK_Z(table->setBatch(records, checkpoints, {}, {}));
+            CHK_Z(mani->addTableFile(1, 0, a.kv.key, table.get()));
+            table.release();
+            return 0;
+        }
+    };
+    {
+        OverlappingTables tables;
+        CHK_Z(tables.create(options));
+    }
+
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    jungle::Record exact;
+    jungle::Record::Holder exact_holder(exact);
+    CHK_Z(db->getRecordByKey(jungle::SizedBuf("e"), exact));
+    CHK_EQ(std::string("e"), exact.kv.value.toString());
+
+    jungle::DB* snap = nullptr;
+    CHK_Z(db->openSnapshot(&snap));
+    for (auto read_option : {jungle::SearchOptions::GREATER,
+                             jungle::SearchOptions::GREATER_OR_EQUAL}) {
+        jungle::SizedBuf bound(read_option == jungle::SearchOptions::GREATER ? "d" : "e");
+        for (jungle::DB* read_db : {snap, db}) {
+            jungle::Record nearest;
+            jungle::Record::Holder holder(nearest);
+            CHK_Z(read_db->getNearestRecordByKey(bound, nearest, read_option));
+            CHK_EQ(std::string("e"), nearest.kv.key.toString());
+            CHK_EQ(exact.seqNum, nearest.seqNum);
+        }
+    }
+    CHK_Z(jungle::DB::close(snap));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
@@ -595,5 +684,7 @@ int main(int argc, char** argv) {
               get_by_prefix_out_of_order_delete_test);
     ts.doTest("get by prefix many tables test",
               get_by_prefix_many_tables_test);
+    ts.doTest("get nearest on reopened overlapping tables",
+              get_nearest_on_reopened_overlapping_tables_test);
     return 0;
 }

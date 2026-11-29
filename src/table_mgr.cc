@@ -805,7 +805,7 @@ Status TableMgr::getSnapTablesNearest(const SnapTableList* snap_tables,
 
     } else if (!entries.empty()) {
         // Same as `TableManifest::getTablesNearest()`:
-        //   greater: target, next
+        //   greater: target, predecessor if overlapping, next
         //   smaller: prev, target
         int64_t idx = std::max(find_snap_entry(entries, key), (int64_t)0);
         auto range = push_snap_entries(entries, idx, tables_out);
