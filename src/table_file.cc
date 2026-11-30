@@ -27,6 +27,9 @@ limitations under the License.
 
 namespace jungle {
 
+// Version 0 filters may omit tombstones whose insertions are in older tables.
+static constexpr uint32_t TABLE_BLOOM_FILTER_VERSION = 1;
+
 static inline fdb_compact_decision fdb_cb_bridge
                                    ( fdb_file_handle *fhandle,
                                      fdb_compaction_status status,
@@ -460,11 +463,9 @@ Status TableFile::loadBloomFilter(const std::string& filename,
 
    try {
     size_t file_size = fOps->eof(b_file);
-    if (!file_size) throw Status();
-
     SizedBuf header( sizeof(uint32_t) * 2 );
     SizedBuf::Holder h_header(header);
-    SizedBuf buf(file_size - header.size);
+    if (file_size <= header.size) throw Status();
 
     TC( fOps->pread(b_file, header.data, header.size, 0) );
     RwSerializer ss(header);
@@ -473,16 +474,18 @@ Status TableFile::loadBloomFilter(const std::string& filename,
     // Version          4 bytes
     // Length (X)       4 bytes
     // Bitmap           X bytes
-    uint32_t ver = ss.getU32(s);
-    (void)ver;
+    uint32_t ver = ss.getU32();
     uint32_t data_size = ss.getU32();
-    (void)data_size;
-    assert(data_size == buf.size);
+    // Incompatible or incomplete filters cannot rule out a table hit.
+    if (ver != TABLE_BLOOM_FILTER_VERSION ||
+        data_size != file_size - header.size) throw Status();
 
+    SizedBuf buf(data_size);
+    SizedBuf::Holder h_buf(buf);
     TC( fOps->pread(b_file, buf.data, data_size, header.size) );
     bf_out = new BloomFilter(0, 3);
-    // Memory region of `buf` will be moved to Bloom filter.
     bf_out->moveBitmapFrom(buf.data, buf.size);
+    buf.clear();
 
     EP( fOps->close(b_file) );
     DELETE(b_file);
@@ -511,7 +514,7 @@ Status TableFile::saveBloomFilter(const std::string& filename,
     SizedBuf::Holder h_buf(buf);
 
     RwSerializer ss(buf);
-    ss.putU32(0);
+    ss.putU32(TABLE_BLOOM_FILTER_VERSION);
     ss.putU32(data_size);
     TC( fOps->pwrite(b_file, buf.data, buf.size, 0) );
     TC( fOps->pwrite(b_file, bf->getPtr(), data_size, buf.size) );
@@ -923,13 +926,11 @@ Status TableFile::setSingle(uint32_t key_hash_val,
 
     offset_out = doc.offset;
 
-    if (rec.isIns()) {
-        // Set bloom filter if exists.
-        if (bfByKey) {
-            uint64_t hash_pair[2];
-            get_hash_pair(db_config, rec.kv.key, false, hash_pair);
-            bfByKey->set(hash_pair);
-        }
+    // A stored tombstone must mask older values in other tables.
+    if (bfByKey && !deletion_executed) {
+        uint64_t hash_pair[2];
+        get_hash_pair(db_config, rec.kv.key, false, hash_pair);
+        bfByKey->set(hash_pair);
     }
     // Put into booster if exists.
     if (tlbByKey) {
