@@ -600,8 +600,10 @@ int get_nearest_on_reopened_overlapping_tables_test() {
     options.fOps = &file_ops;
     options.dbConfig = &config;
 
-    // Construct the on-disk shape the manifest supports after an interrupted
-    // table merge. Reopening detects the overlap between the two ranges.
+    // Synthetic overlap to exercise `prevTableSearchRequired`: reopening
+    // flags the second table. `e` exists only in the predecessor, which an
+    // interrupted merge does not produce, but forward nearest search should
+    // still find it as point get does.
     class OverlappingTables : public jungle::MutableTableMgr {
     public:
         OverlappingTables() : MutableTableMgr(nullptr) {}

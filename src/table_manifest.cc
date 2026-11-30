@@ -750,9 +750,11 @@ Status TableManifest::getTablesNearest(const size_t level,
         return getTablesByHash(l_info, num_partitions, tables_out);
 
     } else {
-        // Other levels: search the target and the adjacent table in the
-        // requested direction. A reopened overlap can also put a forward
-        // candidate in the predecessor.
+        // Other levels:
+        //   greater: target, next
+        //   smaller: prev, target
+        // If `prevTableSearchRequired` is set, return prev for greater
+        // as well, as point and range searches do.
         TableInfo query(level, 0, 0, true);
         query.minKey.referTo(key);
         skiplist_node* cursor = skiplist_find_smaller_or_equal
@@ -760,18 +762,16 @@ Status TableManifest::getTablesNearest(const size_t level,
         if (!cursor) cursor = skiplist_begin(l_info->tables);
 
         if (cursor) {
-            const auto* target = _get_entry(cursor, TableInfo, snode);
-            const bool smaller = s_opt.isSmaller();
-            skiplist_node* cur_prev = (smaller || target->prevTableSearchRequired)
+            const TableInfo* target = _get_entry(cursor, TableInfo, snode);
+            skiplist_node* cur_prev = ( s_opt.isSmaller() ||
+                                        target->prevTableSearchRequired )
                                       ? skiplist_prev(l_info->tables, cursor)
                                       : nullptr;
             skiplist_node* cur_next = s_opt.isGreater()
                                       ? skiplist_next(l_info->tables, cursor)
                                       : nullptr;
 
-            for (skiplist_node* cc: {smaller ? cur_prev : cursor,
-                                    smaller ? cursor : cur_prev,
-                                    cur_next}) {
+            for (skiplist_node* cc: {cur_prev, cursor, cur_next}) {
                 if (!cc) continue;
 
                 TableInfo* t_info = _get_entry(cc, TableInfo, snode);
