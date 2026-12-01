@@ -419,6 +419,7 @@ Status TableMgr::Iterator::seekInternal
          SeekOption opt,
          bool goto_end )
 {
+    if (!fatalError.ok()) return fatalError;
     Status s;
 
     // Remove current items from `curWindow`.
@@ -450,6 +451,10 @@ Status TableMgr::Iterator::seekInternal
         if (s) {
             item->lastRec.free();
             s = item->tItr->get(item->lastRec);
+        }
+        if (!s && s != Status::OUT_OF_RANGE && s != Status::KEY_NOT_FOUND) {
+            fatalError = s;
+            return s;
         }
         if (s) {
             int cmp = 0;

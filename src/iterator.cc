@@ -441,6 +441,7 @@ Status Iterator::IteratorInternal::seekInternal
          SeekOption opt,
          bool goto_end )
 {
+    if (!fatalError.ok()) return fatalError;
     // Empty iterator: do nothing.
     if (!windowCursor) return Status();
 
@@ -489,8 +490,12 @@ Status Iterator::IteratorInternal::seekInternal
             if (item->tableItr) {
                 s = item->tableItr->get(item->lastRec);
             }
-            assert(s);
-
+        }
+        if (!s && s != Status::OUT_OF_RANGE && s != Status::KEY_NOT_FOUND) {
+            fatalError = s;
+            return s;
+        }
+        if (s) {
             int cmp = 0;
             if (goto_end) {
                 // Goto end: special case.

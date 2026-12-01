@@ -639,6 +639,20 @@ int table_file_corruption_test(size_t failing_idx) {
         // Iteration should have been aborted in the middle.
         CHK_SM(count, NUM);
         CHK_Z(itr.close());
+
+        // Other L0 partitions have healthy keys on both sides of the damaged
+        // record. Neither seek direction may substitute one for this landing.
+        const std::string target = "key" + TestSuite::lzStr(6, failing_idx);
+        for (auto direction: {jungle::Iterator::GREATER, jungle::Iterator::SMALLER}) {
+            jungle::Iterator seek_itr;
+            CHK_Z(seek_itr.init(db));
+            CHK_EQ(jungle::Status::CHECKSUM_ERROR,
+                   seek_itr.seek(target, direction).getValue());
+            jungle::Record rec;
+            jungle::Record::Holder holder(rec);
+            CHK_EQ(jungle::Status::CHECKSUM_ERROR, seek_itr.get(rec).getValue());
+            CHK_Z(seek_itr.close());
+        }
     }
 
     // Close.

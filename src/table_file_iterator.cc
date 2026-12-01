@@ -325,14 +325,17 @@ Status TableFile::Iterator::seek(const SizedBuf& key, SeekOption opt) {
         ? FDB_ITR_SEEK_HIGHER
         : FDB_ITR_SEEK_LOWER;
     fs = fdb_iterator_seek(fdbItr, key.data, key.size, fdb_seek_opt);
-    if (fs != FDB_RESULT_SUCCESS) {
+    if (fs == FDB_RESULT_ITERATOR_FAIL || fs == FDB_RESULT_KEY_NOT_FOUND) {
         if (opt == GREATER) {
             fs = fdb_iterator_seek_to_max(fdbItr);
         } else {
             fs = fdb_iterator_seek_to_min(fdbItr);
         }
-        if (fs != FDB_RESULT_SUCCESS) return Status::OUT_OF_RANGE;
+        if (fs == FDB_RESULT_ITERATOR_FAIL || fs == FDB_RESULT_KEY_NOT_FOUND) {
+            return Status::OUT_OF_RANGE;
+        }
     }
+    if (fs != FDB_RESULT_SUCCESS) return toJungleStatus(fs);
     return Status();
 }
 
