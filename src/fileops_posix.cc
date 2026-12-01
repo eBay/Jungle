@@ -18,6 +18,7 @@ limitations under the License.
 
 #include "internal_helper.h"
 
+#include <cerrno>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -117,19 +118,17 @@ Status FileOpsPosix::pwrite(FileHandle* fhandle,
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
     if (count == 0) return Status::OK;
 
+    const auto* bytes = static_cast<const uint8_t*>(buf);
+    size_t remaining = count;
+    while (remaining > 0) {
+        const ssize_t written = ::pwrite(phandle->fd, bytes, remaining, offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return Status::FILE_WRITE_SIZE_MISMATCH;
 
-    size_t num_tries = 0;
-    size_t sleep_time_us = 1;
-    ssize_t r = -1;
-    do {
-        r = ::pwrite(phandle->fd, buf, count, offset);
-        if (r == (ssize_t)count) break;
-
-        Timer::sleepUs(sleep_time_us);
-        sleep_time_us = std::min(sleep_time_us * 2, (size_t)MAX_SLEEP_US);
-    } while (r != (ssize_t)count && ++num_tries < MAX_TRIES);
-    if (r != (ssize_t)count) return Status::FILE_WRITE_SIZE_MISMATCH;
-
+        bytes += written;
+        offset += written;
+        remaining -= written;
+    }
     return Status();
 }
 
@@ -142,20 +141,9 @@ Status FileOpsPosix::append(FileHandle* fhandle,
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
     if (count == 0) return Status::OK;
 
-    size_t num_tries = 0;
-    size_t sleep_time_us = 1;
-    ssize_t r = -1;
-    off_t offset = ::lseek(phandle->fd, 0, SEEK_END);
-    do {
-        r = ::pwrite(phandle->fd, buf, count, offset);
-        if (r == (ssize_t)count) break;
-
-        Timer::sleepUs(sleep_time_us);
-        sleep_time_us = std::min(sleep_time_us * 2, (size_t)MAX_SLEEP_US);
-    } while (r != (ssize_t)count && ++num_tries < MAX_TRIES);
-    if (r != (ssize_t)count) return Status::FILE_WRITE_SIZE_MISMATCH;
-
-    return Status();
+    const off_t offset = ::lseek(phandle->fd, 0, SEEK_END);
+    if (offset < 0) return Status::FILE_WRITE_SIZE_MISMATCH;
+    return pwrite(fhandle, buf, count, offset);
 }
 
 cs_off_t FileOpsPosix::eof(FileHandle* fhandle) {

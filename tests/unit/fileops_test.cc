@@ -17,6 +17,13 @@ limitations under the License.
 #include <stdio.h>
 #include <string.h>
 
+#ifdef __linux__
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "fileops_posix.h"
 
 #include "test_common.h"
@@ -131,6 +138,52 @@ int eof_test()
 
     return 0;
 }
+
+#ifdef __linux__
+int partial_write_limit_test()
+{
+    const std::string prefix = "file_posix_size_limit_test";
+    TestSuite::clearTestFile(prefix);
+    const std::string filename = TestSuite::getTestFileName(prefix);
+    const pid_t child = fork();
+    CHK_OK(child >= 0);
+    if (child == 0) {
+        // Isolate the limit and signal handler from the other file tests.
+        const struct rlimit limit = {128, 128};
+        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR ||
+            setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+            _exit(1);
+        }
+
+        FileOpsPosix ops;
+        FileHandle* handle = nullptr;
+        if (!ops.open(&handle, filename, FileOps::NORMAL)) _exit(2);
+        char buf[256];
+        memset(buf, 'x', sizeof(buf));
+
+        // The first syscall writes 128 bytes. Subsequent calls beyond the
+        // file limit fail with EFBIG. Retrying the same prefix must not hang.
+        alarm(5);
+        if (ops.pwrite(handle, buf, sizeof(buf), 0) !=
+                Status::FILE_WRITE_SIZE_MISMATCH ||
+            ops.eof(handle) != 128 ||
+            ops.append(handle, buf, 1) != Status::FILE_WRITE_SIZE_MISMATCH) {
+            _exit(3);
+        }
+        alarm(0);
+        if (!ops.close(handle)) _exit(4);
+        delete handle;
+        _exit(0);
+    }
+
+    int status = 0;
+    const pid_t finished = waitpid(child, &status, 0);
+    TestSuite::clearTestFile(prefix);
+    CHK_EQ(child, finished);
+    CHK_EQ(0, status);
+    return 0;
+}
+#endif
 
 int fsync_test()
 {
@@ -323,6 +376,9 @@ int main(int argc, char** argv) {
     test.doTest("read write without open test", read_write_without_open_test);
     test.doTest("normal read write test", normal_read_write_test);
     test.doTest("file EOF test", eof_test);
+#ifdef __linux__
+    test.doTest("partial write at the file size limit", partial_write_limit_test);
+#endif
     test.doTest("file fsync test", fsync_test);
     test.doTest("file exist test", exist_test);
     test.doTest("file remove test", remove_test);
