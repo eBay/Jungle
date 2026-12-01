@@ -27,6 +27,50 @@ limitations under the License.
 
 namespace level_extension_test {
 
+int flushed_tombstone_bloom_filter_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config)
+    config.numL0Partitions = 1;
+    config.nextLevelExtension = true;
+    config.bloomFilterBitsPerUnit = 10;
+    config.autoLogFlush = false;
+
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    jungle::SizedBuf key("victim"), old_value("old value");
+    jungle::FlushOptions flush;
+    flush.beyondLastSync = true;
+    CHK_Z(db->set(jungle::KV(key, old_value)));
+    CHK_Z(db->flushLogs(flush));
+    CHK_Z(db->compactL0(jungle::CompactOptions(), 0));
+    CHK_Z(db->del(key));
+
+    auto check_deleted = [&]() -> int {
+        jungle::SizedBuf value;
+        jungle::SizedBuf::Holder h_value(value);
+        CHK_EQ(jungle::Status::KEY_NOT_FOUND, db->get(key, value).getValue());
+        jungle::Record rec;
+        jungle::Record::Holder h_rec(rec);
+        CHK_EQ(jungle::Status::KEY_NOT_FOUND, db->getRecordByKey(key, rec).getValue());
+        CHK_Z(db->getRecordByKey(key, rec, true));
+        CHK_TRUE(rec.isDel());
+        return 0;
+    };
+    CHK_Z(check_deleted());
+    CHK_Z(db->flushLogs(flush)); // The tombstone is in L0, its insertion in L1.
+    CHK_Z(check_deleted());
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(check_deleted());
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int next_level_basic_test() {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
@@ -1694,6 +1738,9 @@ int main(int argc, char** argv) {
     //ts.options.printTestMessage = true;
     ts.doTest("next level basic test",
               next_level_basic_test);
+
+    ts.doTest("flushed tombstone bloom filter test",
+              flushed_tombstone_bloom_filter_test);
 
     ts.doTest("interlevel compaction cancel test",
               interlevel_compaction_cancel_test);
