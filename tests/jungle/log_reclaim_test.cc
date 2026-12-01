@@ -1236,8 +1236,8 @@ int patch_manifest_tail_min_seq(const std::string& path,
 // sync() that started before the rollover and covers only log1.
 // Needs: rollover (maxEntriesInLogFile / maxLogFileSize). 451/NIL also
 // needs sync() running concurrently with writes.
-// Realism: high. The incident started from this state (log 367286 451/NIL,
-// records 451..456 on disk).
+// Realism: high. Rollover is part of normal operation, and the crash window
+// is the whole first sync() after it.
 int inconsistent_manifest_recovery_test(bool valid_minseq) {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
@@ -1652,8 +1652,8 @@ int manifest_crash_stale_before_empty_tail_test(bool zero_length_last) {
 //   5. Crash before that sync's manifest store.
 // Needs: more than one log file's worth of writes between two syncs, e.g. a
 // large append batch or a sync() stalled on a slow fsync.
-// Realism: medium. Depends on file size vs. sync frequency; rarer with large
-// files (MonstorDB defaults: 32 MB, 256K entries).
+// Realism: medium. Depends on file size vs. sync frequency; rarer with
+// larger log files.
 int manifest_crash_stale_across_rollovers_test() {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
@@ -1698,9 +1698,9 @@ int manifest_crash_stale_across_rollovers_test() {
 // the file has 451..456 with the new 453. Crash before its manifest store.
 // Needs: allowOverwriteSeqNum = true and a caller that overwrites without
 // rolling back first.
-// Realism: low for MonstorDB. write_at() calls rollback(index - 1) first,
-// which truncates the file. It skips the rollback only if getMaxSeqNum() is
-// below the index, as in the incident, where the stale manifest hid 451..456.
+// Realism: low. A caller usually calls rollback() before overwriting, which
+// truncates the file. The rollback may be skipped if getMaxSeqNum() is below
+// the overwritten seq, e.g. when a stale manifest hides synced records.
 int manifest_crash_overwrite_test(bool unsynced_log) {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
@@ -1760,12 +1760,12 @@ int manifest_crash_overwrite_test(bool unsynced_log) {
 //      to log2 (start seq 457). The rollover stores log1 451/453, log2 NIL/NIL.
 //   3. setSN(471..473). sync(true) flushes and fsyncs log1 and log2.
 //   4. Crash before that sync's manifest store.
-// Needs: rollover plus a caller that skips seqs. In MonstorDB, compact()
-// writes a dummy entry at last_log_index when the log is behind a snapshot,
-// then calls sync(true) and purges up to that index.
-// Realism: low. The skip must land on a file boundary, and compact() purges
-// log1 right after its sync. The test mainly checks that a gap is not
-// treated as corruption.
+// Needs: rollover plus a caller that skips seqs, e.g. one that writes a
+// marker at a higher seq to catch up with a snapshot, then calls sync(true)
+// and purges the logs up to that marker.
+// Realism: low. The skip must land on a file boundary, and the logs before
+// the marker are usually purged right after the sync. The test mainly checks
+// that a gap is not treated as corruption.
 int manifest_crash_seq_gap_test() {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
