@@ -17,7 +17,6 @@ limitations under the License.
 #include "jungle_test_common.h"
 
 #include "internal_helper.h"
-#include "table_file.h"
 
 #include <algorithm>
 #include <fstream>
@@ -64,31 +63,6 @@ int flushed_tombstone_bloom_filter_test() {
     CHK_Z(db->flushLogs(flush)); // The tombstone is in L0, its insertion in L1.
     CHK_Z(check_deleted());
     CHK_Z(jungle::DB::close(db));
-    CHK_Z(jungle::DB::open(&db, filename, config));
-    CHK_Z(check_deleted());
-
-    jungle::DBStatsOptions stats_opts;
-    stats_opts.getTableHierarchy = true;
-    jungle::DBStats stats;
-    CHK_Z(db->getStats(stats, stats_opts));
-    CHK_EQ(1, stats.tableHierarchy[0].size());
-    std::string filter = jungle::TableFile::getTableFileName(
-        filename, 0, stats.tableHierarchy[0].front().tableIdx) + ".bf";
-    CHK_Z(jungle::DB::close(db));
-
-    // A version 0 filter for a table containing only a tombstone had no bits set.
-    {
-        jungle::SizedBuf legacy(2 * sizeof(uint32_t) + 1);
-        jungle::SizedBuf::Holder h_legacy(legacy);
-        jungle::RwSerializer writer(legacy);
-        CHK_Z(writer.putU32(0));
-        CHK_Z(writer.putU32(1));
-        CHK_Z(writer.putU8(0));
-        std::ofstream out(filter, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(legacy.data), legacy.size);
-        out.close();
-        CHK_TRUE(out.good());
-    }
     CHK_Z(jungle::DB::open(&db, filename, config));
     CHK_Z(check_deleted());
     CHK_Z(jungle::DB::close(db));

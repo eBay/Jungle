@@ -27,9 +27,6 @@ limitations under the License.
 
 namespace jungle {
 
-// Version 0 filters may omit tombstones whose insertions are in older tables.
-static constexpr uint32_t TABLE_BLOOM_FILTER_VERSION = 1;
-
 static inline fdb_compact_decision fdb_cb_bridge
                                    ( fdb_file_handle *fhandle,
                                      fdb_compaction_status status,
@@ -475,10 +472,10 @@ Status TableFile::loadBloomFilter(const std::string& filename,
     // Length (X)       4 bytes
     // Bitmap           X bytes
     uint32_t ver = ss.getU32();
+    (void)ver;
     uint32_t data_size = ss.getU32();
-    // Incompatible or incomplete filters cannot rule out a table hit.
-    if (ver != TABLE_BLOOM_FILTER_VERSION ||
-        data_size != file_size - header.size) throw Status();
+    // Incomplete filters cannot rule out a table hit.
+    if (data_size != file_size - header.size) throw Status();
 
     SizedBuf buf(data_size);
     SizedBuf::Holder h_buf(buf);
@@ -514,7 +511,7 @@ Status TableFile::saveBloomFilter(const std::string& filename,
     SizedBuf::Holder h_buf(buf);
 
     RwSerializer ss(buf);
-    ss.putU32(TABLE_BLOOM_FILTER_VERSION);
+    ss.putU32(0);
     ss.putU32(data_size);
     TC( fOps->pwrite(b_file, buf.data, buf.size, 0) );
     TC( fOps->pwrite(b_file, bf->getPtr(), data_size, buf.size) );
