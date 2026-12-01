@@ -16,17 +16,14 @@ limitations under the License.
 
 #include "fileops_posix.h"
 
+#include "fileops_retry.h"
 #include "internal_helper.h"
 
-#include <cerrno>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 namespace jungle {
-
-#define MAX_TRIES (100)
-#define MAX_SLEEP_US (500000) // 500 ms
 
 class FileHandlePosix : public FileHandle {
 public:
@@ -47,7 +44,7 @@ public:
 };
 
 
-static FileHandlePosix* getHandle(FileHandle* fhandle) {
+static FileHandlePosix* get_handle(FileHandle* fhandle) {
     return static_cast<FileHandlePosix*>(fhandle);
 }
 
@@ -70,7 +67,7 @@ Status FileOpsPosix::open(FileHandle** fhandle_out,
 }
 
 Status FileOpsPosix::close(FileHandle* fhandle) {
-    FileHandlePosix* phandle = getHandle(fhandle);
+    FileHandlePosix* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
 
@@ -86,24 +83,19 @@ Status FileOpsPosix::pread(FileHandle* fhandle,
                            size_t count,
                            cs_off_t offset)
 {
-    FileHandlePosix* phandle = getHandle(fhandle);
+    FileHandlePosix* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
     if (count == 0) return Status::OK;
 
     if (!buf) return Status::INVALID_PARAMETERS;
 
-    size_t num_tries = 0;
-    size_t sleep_time_us = 1;
-    ssize_t r = -1;
-    do {
-        r = ::pread(phandle->fd, buf, count, offset);
-        if (r == (ssize_t)count) break;
-
-        Timer::sleepUs(sleep_time_us);
-        sleep_time_us = std::min(sleep_time_us * 2, (size_t)MAX_SLEEP_US);
-    } while (r != (ssize_t)count && ++num_tries < MAX_TRIES);
-    if (r != (ssize_t)count) return Status::FILE_READ_SIZE_MISMATCH;
+    auto* bytes = static_cast<uint8_t*>(buf);
+    const TransferResult r =
+        transfer_all(count, true, 0, [&](size_t done, size_t remaining) {
+            return ::pread(phandle->fd, bytes + done, remaining, offset + done);
+        });
+    if (!r.ok) return Status::FILE_READ_SIZE_MISMATCH;
 
     return Status();
 }
@@ -113,22 +105,18 @@ Status FileOpsPosix::pwrite(FileHandle* fhandle,
                             size_t count,
                             cs_off_t offset)
 {
-    FileHandlePosix* phandle = getHandle(fhandle);
+    FileHandlePosix* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
     if (count == 0) return Status::OK;
 
     const auto* bytes = static_cast<const uint8_t*>(buf);
-    size_t remaining = count;
-    while (remaining > 0) {
-        const ssize_t written = ::pwrite(phandle->fd, bytes, remaining, offset);
-        if (written < 0 && errno == EINTR) continue;
-        if (written <= 0) return Status::FILE_WRITE_SIZE_MISMATCH;
+    const TransferResult r =
+        transfer_all(count, false, 0, [&](size_t done, size_t remaining) {
+            return ::pwrite(phandle->fd, bytes + done, remaining, offset + done);
+        });
+    if (!r.ok) return Status::FILE_WRITE_SIZE_MISMATCH;
 
-        bytes += written;
-        offset += written;
-        remaining -= written;
-    }
     return Status();
 }
 
@@ -136,7 +124,7 @@ Status FileOpsPosix::append(FileHandle* fhandle,
                             const void* buf,
                             size_t count)
 {
-    FileHandlePosix* phandle = getHandle(fhandle);
+    FileHandlePosix* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
     if (count == 0) return Status::OK;
@@ -147,7 +135,7 @@ Status FileOpsPosix::append(FileHandle* fhandle,
 }
 
 cs_off_t FileOpsPosix::eof(FileHandle* fhandle) {
-    FileHandlePosix* phandle = getHandle(fhandle);
+    FileHandlePosix* phandle = get_handle(fhandle);
     if (!phandle) return -1;
     if (phandle->fd <= 0) return -1;
 
@@ -155,14 +143,14 @@ cs_off_t FileOpsPosix::eof(FileHandle* fhandle) {
 }
 
 Status FileOpsPosix::flush(FileHandle* fhandle) {
-    FileHandlePosix* phandle = getHandle(fhandle);
+    FileHandlePosix* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
     return Status();
 }
 
 Status FileOpsPosix::fsync(FileHandle* fhandle) {
-    FileHandlePosix* phandle = getHandle(fhandle);
+    FileHandlePosix* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
 
@@ -175,7 +163,7 @@ Status FileOpsPosix::fsync(FileHandle* fhandle) {
 Status FileOpsPosix::ftruncate(FileHandle* fhandle,
                                cs_off_t length)
 {
-    FileHandlePosix* phandle = getHandle(fhandle);
+    FileHandlePosix* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
 

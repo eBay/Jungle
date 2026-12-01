@@ -16,6 +16,8 @@ limitations under the License.
 
 #include "fileops_directio.h"
 
+#include "fileops_retry.h"
+
 #include <cerrno>
 #include <cstdlib>
 #include <string>
@@ -23,9 +25,6 @@ limitations under the License.
 #include <unistd.h>
 
 namespace jungle {
-
-#define MAX_TRIES (100)
-#define MAX_SLEEP_US (500000) // 500 ms
 
 class FileHandleDirectIO : public FileHandle {
 public:
@@ -83,7 +82,7 @@ struct AlignedMemoryHolder {
     void* bufPtr;
 };
 
-static FileHandleDirectIO* getHandle(FileHandle* fhandle) {
+static FileHandleDirectIO* get_handle(FileHandle* fhandle) {
     return dynamic_cast<FileHandleDirectIO*>(fhandle);
 }
 
@@ -119,9 +118,6 @@ Status FileOpsDirectIO::readInternal(const std::string &pathname,
                                      size_t nbyte,
                                      off_t offset)
 {
-    size_t num_tries = 0;
-    size_t sleep_time_us = 1;
-    ssize_t r = -1;
     size_t read_size = nbyte;
     size_t need_align = nbyte % alignSize;
     if (need_align > 0) {
@@ -131,30 +127,68 @@ Status FileOpsDirectIO::readInternal(const std::string &pathname,
         read_size += (alignSize - need_align);
     }
 
-    do {
-        r = ::pread(fd, buf, read_size, offset);
-        if (r == (ssize_t) nbyte) break;
-        int n = errno;
-        num_tries++;
+    auto* bytes = static_cast<uint8_t*>(buf);
+    const TransferResult r = transfer_all(
+        nbyte, true, alignSize,
+        [&](size_t done, size_t) {
+            return ::pread(fd, bytes + done, read_size - done, offset + done);
+        },
+        [&](int err, size_t num_retries) {
+            _log_err(myLog,
+                     "failed to read log file %s, offset %ld, "
+                     "bytes %zu, errno %d, msg %s, retrying %zu...",
+                     pathname.c_str(), offset,
+                     nbyte, err, strerror(err), num_retries);
+        });
+    if (!r.ok) {
         _log_err(myLog,
-                 "failed to read log file %s, offset %ld, "
-                 "bytes %zu, errno %d, msg %s, retrying %d...",
-                 pathname.c_str(), offset,
-                 nbyte, n, strerror(n), num_tries);
-        Timer::sleepUs(sleep_time_us);
-        sleep_time_us = std::min(sleep_time_us * 2, (size_t) MAX_SLEEP_US);
-    } while (r != (ssize_t) nbyte && ++num_tries < MAX_TRIES);
-    if (r != (ssize_t) nbyte) {
-        _log_err(myLog,
-                 "failed to read log file %s after %d retries, "
-                 "offset %ld, bytes %zu",
-                 pathname.c_str(), num_tries, offset, nbyte);
+                 "failed to read log file %s after %zu retries, "
+                 "offset %ld, bytes %zu, errno %d, msg %s",
+                 pathname.c_str(), r.numRetries, offset, nbyte,
+                 r.lastErrno,
+                 r.lastErrno ? strerror(r.lastErrno) : "unexpected EOF");
         return Status::FILE_READ_SIZE_MISMATCH;
-    } else if (num_tries > 0) {
+    } else if (r.numRetries > 0) {
         _log_warn(myLog,
-                  "read log file %s succeed after %d retries, "
+                  "read log file %s succeed after %zu retries, "
                   "offset %ld, bytes %zu",
-                  pathname.c_str(), num_tries, offset, nbyte);
+                  pathname.c_str(), r.numRetries, offset, nbyte);
+    }
+    return Status::OK;
+}
+
+Status FileOpsDirectIO::writeInternal(const std::string &pathname,
+                                      int fd,
+                                      const void* buf,
+                                      size_t nbyte,
+                                      off_t offset)
+{
+    const auto* bytes = static_cast<const uint8_t*>(buf);
+    const TransferResult r = transfer_all(
+        nbyte, false, alignSize,
+        [&](size_t done, size_t remaining) {
+            return ::pwrite(fd, bytes + done, remaining, offset + done);
+        },
+        [&](int err, size_t num_retries) {
+            _log_err(myLog,
+                     "failed to write log file %s, offset %ld, "
+                     "bytes %zu, errno %d, msg %s, retrying %zu...",
+                     pathname.c_str(), offset,
+                     nbyte, err, strerror(err), num_retries);
+        });
+    if (!r.ok) {
+        _log_err(myLog,
+                 "failed to write log file %s after %zu retries, "
+                 "offset %ld, bytes %zu, errno %d, msg %s",
+                 pathname.c_str(), r.numRetries, offset, nbyte,
+                 r.lastErrno,
+                 r.lastErrno ? strerror(r.lastErrno) : "no progress");
+        return Status::FILE_WRITE_SIZE_MISMATCH;
+    } else if (r.numRetries > 0) {
+        _log_warn(myLog,
+                  "write log file %s succeed after %zu retries, "
+                  "offset %ld, bytes %zu",
+                  pathname.c_str(), r.numRetries, offset, nbyte);
     }
     return Status::OK;
 }
@@ -236,7 +270,7 @@ Status FileOpsDirectIO::open(FileHandle** fhandle_out,
 }
 
 Status FileOpsDirectIO::close(FileHandle* fhandle) {
-    FileHandleDirectIO* phandle = getHandle(fhandle);
+    FileHandleDirectIO* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
 
@@ -274,7 +308,7 @@ Status FileOpsDirectIO::pread(FileHandle* fhandle,
                               size_t count,
                               cs_off_t _offset)
 {
-    FileHandleDirectIO* phandle = getHandle(fhandle);
+    FileHandleDirectIO* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
     if (count == 0) return Status::OK;
@@ -354,13 +388,10 @@ Status FileOpsDirectIO::append(FileHandle* fhandle,
                                const void* buf,
                                size_t count)
 {
-    FileHandleDirectIO* phandle = getHandle(fhandle);
+    FileHandleDirectIO* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
     if (count == 0) return Status::OK;
-
-    size_t sleep_time_us = 1;
-    ssize_t r = -1;
 
     size_t source_pos = 0;
 
@@ -380,37 +411,12 @@ Status FileOpsDirectIO::append(FileHandle* fhandle,
 
         // Flush, once write buffer is full
         if (bufferSize <= phandle->bufPos) {
-            size_t num_tries = 0;
-            do {
-                r = ::pwrite(phandle->fd,
-                             phandle->bufPtr,
-                             bufferSize,
-                             phandle->filePos);
-                if (r == (ssize_t) bufferSize) break;
-                int n = errno;
-                num_tries++;
-                _log_err(myLog,
-                         "failed to write log file %s, offset %zu, "
-                         "bytes %d, errno %d, msg %s, retrying %d...",
-                         phandle->pathname.c_str(), phandle->filePos,
-                         bufferSize, n, strerror(n), num_tries);
-                Timer::sleepUs(sleep_time_us);
-                sleep_time_us = std::min(sleep_time_us * 2, (size_t) MAX_SLEEP_US);
-            } while (r != (ssize_t) bufferSize && num_tries < MAX_TRIES);
-            if (r != (ssize_t) bufferSize) {
-                _log_err(myLog,
-                         "failed to write log file %s after %d retries, "
-                         "offset %zu, bytes %d",
-                         phandle->pathname.c_str(), num_tries,
-                         phandle->filePos, bufferSize);
-                return Status::FILE_WRITE_SIZE_MISMATCH;
-            } else if (num_tries > 0) {
-                _log_warn(myLog,
-                          "Write log file %s succeed after %d retries, "
-                          "offset %zu, bytes %d",
-                          phandle->pathname.c_str(), num_tries,
-                          phandle->filePos, bufferSize);
-            }
+            Status s = writeInternal(phandle->pathname,
+                                     phandle->fd,
+                                     phandle->bufPtr,
+                                     bufferSize,
+                                     phandle->filePos);
+            if (!s) return s;
             phandle->bufPos = 0;
             phandle->filePos += bufferSize;
             if (phandle->filePos > phandle->flushedFilePos) {
@@ -422,7 +428,7 @@ Status FileOpsDirectIO::append(FileHandle* fhandle,
 }
 
 cs_off_t FileOpsDirectIO::eof(FileHandle* fhandle) {
-    FileHandleDirectIO* phandle = getHandle(fhandle);
+    FileHandleDirectIO* phandle = get_handle(fhandle);
     if (!phandle) return -1;
     if (phandle->fd <= 0) return -1;
     int r = ::lseek(phandle->fd, 0, SEEK_END);
@@ -436,7 +442,7 @@ cs_off_t FileOpsDirectIO::eof(FileHandle* fhandle) {
 }
 
 Status FileOpsDirectIO::flush(FileHandle* fhandle) {
-    FileHandleDirectIO* phandle = getHandle(fhandle);
+    FileHandleDirectIO* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
     if (0 == phandle->bufPos) return Status();
@@ -466,39 +472,12 @@ Status FileOpsDirectIO::flush(FileHandle* fhandle) {
     }
     assert(aligned_pos > 0 && aligned_pos <= bufferSize);
 
-    size_t num_tries = 0;
-    size_t sleep_time_us = 1;
-    ssize_t r = -1;
-    do {
-        r = ::pwrite(phandle->fd,
-                     phandle->bufPtr,
-                     aligned_pos,
-                     phandle->filePos);
-        if (r == (ssize_t) aligned_pos) break;
-        int n = errno;
-        num_tries++;
-        _log_err(myLog,
-                 "failed to write log file %s, offset %zu, "
-                 "bytes %zu, errno %d, msg %s, retrying %d...",
-                 phandle->pathname.c_str(), phandle->filePos,
-                 aligned_pos, n, strerror(n), num_tries);
-        Timer::sleepUs(sleep_time_us);
-        sleep_time_us = std::min(sleep_time_us * 2, (size_t) MAX_SLEEP_US);
-    } while (r != (ssize_t) aligned_pos && num_tries < MAX_TRIES);
-    if (r != (ssize_t) aligned_pos) {
-        _log_err(myLog,
-                 "failed to write log file %s after %d retries, "
-                 "offset %zu, bytes %zu",
-                 phandle->pathname.c_str(), num_tries,
-                 phandle->filePos, aligned_pos);
-        return Status::FILE_WRITE_SIZE_MISMATCH;
-    } else if (num_tries > 0) {
-        _log_warn(myLog,
-                  "write log file %s succeed after %d retries, "
-                  "offset %zu, bytes %zu",
-                  phandle->pathname.c_str(), num_tries,
-                  phandle->filePos, aligned_pos);
-    }
+    Status s = writeInternal(phandle->pathname,
+                             phandle->fd,
+                             phandle->bufPtr,
+                             aligned_pos,
+                             phandle->filePos);
+    if (!s) return s;
 
     phandle->flushedFilePos = phandle->filePos + phandle->bufPos;
     // Don't need to change buf&file position
@@ -507,7 +486,7 @@ Status FileOpsDirectIO::flush(FileHandle* fhandle) {
 }
 
 Status FileOpsDirectIO::fsync(FileHandle* fhandle) {
-    FileHandleDirectIO* phandle = getHandle(fhandle);
+    FileHandleDirectIO* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
     // Avoid duplicate fsync
@@ -530,7 +509,7 @@ Status FileOpsDirectIO::fsync(FileHandle* fhandle) {
 Status FileOpsDirectIO::ftruncate(FileHandle* fhandle,
                                   cs_off_t _length)
 {
-    FileHandleDirectIO* phandle = getHandle(fhandle);
+    FileHandleDirectIO* phandle = get_handle(fhandle);
     if (!phandle) return Status::NULL_FILEOPS_HANDLE;
     if (phandle->fd <= 0) return Status::INVALID_FILE_DESCRIPTOR;
     if (_length < 0) return Status::INVALID_PARAMETERS;
