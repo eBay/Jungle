@@ -263,8 +263,10 @@ Status LogManifest::create(const std::string& path,
 //
 // CORRUPTED(f):
 //   if !truncateInconsecutiveLogs: FILE_CORRUPTION
-//   else drop f and all later files, losing their records (max/synced
-//   log = f - 1), and continue with the previous file as the last one.
+//   else drop f and all later files, losing their records, and continue
+//   with the previous file as the last one: max/synced log = f - 1, and
+//   flushed log = min(flushed log, f - 1). If f is the first file, no file
+//   is left: reset synced/flushed log, and a new log 0 is created.
 //
 // Removing empty tail files lowers max/synced/flushed log numbers to
 // the new last file.
@@ -301,10 +303,22 @@ Status LogManifest::reconcileWithLogFiles(std::vector<Entry>& entries,
                                return tt.fileNum >= file_num;
                            }),
             truncations_out.end());
-        if (file_num) {
+        if (idx == 0) {
+            // Same as no valid log file: `LogMgr::init` creates a new
+            // log 0, so the next log file number should follow it.
+            maxLogFileNum = 0;
+            lastFlushedLog = NOT_INITIALIZED;
+            lastSyncedLog = NOT_INITIALIZED;
+            last_synced_log = NOT_INITIALIZED;
+        } else {
             maxLogFileNum = file_num - 1;
             lastSyncedLog = file_num - 1;
             last_synced_log = file_num - 1;
+            // Otherwise, the next open skips all kept files.
+            if ( valid_number(lastFlushedLog) &&
+                 lastFlushedLog >= file_num ) {
+                lastFlushedLog = file_num - 1;
+            }
         }
         next_min_seq = NOT_INITIALIZED;
         num_empty_tail = 0;
