@@ -72,6 +72,11 @@ private:
                         void* buf,
                         size_t nbyte,
                         off_t offset);
+    Status writeInternal(const std::string &pathname,
+                         int fd,
+                         const void* buf,
+                         size_t nbyte,
+                         off_t offset);
 
     SimpleLogger* myLog;
 

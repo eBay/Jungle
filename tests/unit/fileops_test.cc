@@ -17,7 +17,20 @@ limitations under the License.
 #include <stdio.h>
 #include <string.h>
 
+#include <cerrno>
+#include <functional>
+#include <utility>
+#include <vector>
+
+#ifdef __linux__
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "fileops_posix.h"
+#include "fileops_retry.h"
 
 #include "test_common.h"
 
@@ -131,6 +144,192 @@ int eof_test()
 
     return 0;
 }
+
+int read_past_eof_test()
+{
+    const std::string prefix = "file_posix_test";
+    TestSuite::clearTestFile(prefix);
+    std::string filename = TestSuite::getTestFileName(prefix);
+
+    Status s;
+    FileOps* ops = new FileOpsPosix();
+    FileHandle* fhandle;
+    char buf[256];
+
+    s = ops->open(&fhandle, filename.c_str(), FileOps::NORMAL);
+    CHK_OK(s);
+
+    memset(buf, 'x', 128);
+    s = ops->pwrite(fhandle, buf, 128, 0);
+    CHK_OK(s);
+
+    // A read crossing EOF cannot complete, so it should fail
+    // immediately instead of retrying.
+    TestSuite::Timer timer;
+    s = ops->pread(fhandle, buf, 256, 0);
+    CHK_EQ(Status::FILE_READ_SIZE_MISMATCH, s.getValue());
+    s = ops->pread(fhandle, buf, 1, 128);
+    CHK_EQ(Status::FILE_READ_SIZE_MISMATCH, s.getValue());
+    CHK_SM(timer.getTimeUs(), 100000);
+
+    s = ops->close(fhandle);
+    CHK_OK(s);
+
+    delete fhandle;
+    delete ops;
+    TestSuite::clearTestFile(prefix);
+
+    return 0;
+}
+
+// Returns the scripted results of `io` calls in order, and records the
+// `(done, remaining)` arguments of each call.
+struct ScriptedIo {
+    struct Result {
+        ssize_t ret;
+        int err;
+    };
+
+    explicit ScriptedIo(std::vector<Result> _results)
+        : results(std::move(_results)) {}
+
+    ssize_t operator()(size_t done, size_t remaining) {
+        calls.emplace_back(done, remaining);
+        const Result& res = results[std::min(calls.size(), results.size()) - 1];
+        errno = res.err;
+        return res.ret;
+    }
+
+    std::vector<Result> results;
+    std::vector<std::pair<size_t, size_t>> calls;
+};
+
+int transfer_all_aligned_resume_test()
+{
+    using Calls = std::vector<std::pair<size_t, size_t>>;
+
+    // A partial transfer resumes from the last aligned boundary.
+    ScriptedIo io({{700, 0}, {1536, 0}});
+    TransferResult r = transfer_all(2048, false, 512, std::ref(io));
+    CHK_OK(r.ok);
+    CHK_EQ(0, r.numRetries);
+    CHK_OK(io.calls == Calls({{0, 2048}, {512, 1536}}));
+
+    // Without alignment, it resumes exactly where it stopped.
+    io = ScriptedIo({{700, 0}, {1348, 0}});
+    r = transfer_all(2048, false, 0, std::ref(io));
+    CHK_OK(r.ok);
+    CHK_OK(io.calls == Calls({{0, 2048}, {700, 1348}}));
+
+    // The end of the transfer may be unaligned.
+    io = ScriptedIo({{700, 0}});
+    r = transfer_all(700, true, 512, std::ref(io));
+    CHK_OK(r.ok);
+    CHK_EQ(1, io.calls.size());
+
+    // Transferring less than one aligned unit is no progress,
+    // so it should give up after the retry limit.
+    io = ScriptedIo({{100, 0}});
+    r = transfer_all(2048, false, 512, std::ref(io));
+    CHK_NOT(r.ok);
+    CHK_EQ(0, r.lastErrno);
+    CHK_EQ(FILEOPS_MAX_TRIES, io.calls.size());
+    for (auto& entry: io.calls) CHK_EQ(0, entry.first);
+
+    return 0;
+}
+
+int transfer_all_retry_policy_test()
+{
+    // EINTR: retry immediately, without backoff.
+    ScriptedIo io({{-1, EINTR}, {256, 0}});
+    TransferResult r = transfer_all(256, false, 0, std::ref(io));
+    CHK_OK(r.ok);
+    CHK_EQ(0, r.numRetries);
+    CHK_EQ(2, io.calls.size());
+
+    // EAGAIN, EBUSY, EIO: retry with backoff.
+    for (int err: {EAGAIN, EBUSY, EIO}) {
+        io = ScriptedIo({{-1, err}, {256, 0}});
+        r = transfer_all(256, false, 0, std::ref(io));
+        CHK_OK(r.ok);
+        CHK_EQ(1, r.numRetries);
+
+        io = ScriptedIo({{-1, err}});
+        r = transfer_all(256, false, 0, std::ref(io));
+        CHK_NOT(r.ok);
+        CHK_EQ(err, r.lastErrno);
+        CHK_EQ(FILEOPS_MAX_TRIES, io.calls.size());
+    }
+
+    // ENOSPC, EBADF, EINVAL: fail immediately.
+    for (int err: {ENOSPC, EBADF, EINVAL}) {
+        io = ScriptedIo({{-1, err}, {256, 0}});
+        r = transfer_all(256, false, 0, std::ref(io));
+        CHK_NOT(r.ok);
+        CHK_EQ(err, r.lastErrno);
+        CHK_EQ(1, io.calls.size());
+    }
+
+    // 0 means EOF for reads, but no progress for writes.
+    io = ScriptedIo({{0, 0}, {256, 0}});
+    r = transfer_all(256, true, 0, std::ref(io));
+    CHK_NOT(r.ok);
+    CHK_EQ(1, io.calls.size());
+
+    io = ScriptedIo({{0, 0}, {256, 0}});
+    r = transfer_all(256, false, 0, std::ref(io));
+    CHK_OK(r.ok);
+    CHK_EQ(1, r.numRetries);
+
+    return 0;
+}
+
+#ifdef __linux__
+int partial_write_limit_test()
+{
+    const std::string prefix = "file_posix_size_limit_test";
+    TestSuite::clearTestFile(prefix);
+    const std::string filename = TestSuite::getTestFileName(prefix);
+    const pid_t child = fork();
+    CHK_OK(child >= 0);
+    if (child == 0) {
+        // Isolate the limit and signal handler from the other file tests.
+        const struct rlimit limit = {128, 128};
+        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR ||
+            setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+            _exit(1);
+        }
+
+        FileOpsPosix ops;
+        FileHandle* handle = nullptr;
+        if (!ops.open(&handle, filename, FileOps::NORMAL)) _exit(2);
+        char buf[256];
+        memset(buf, 'x', sizeof(buf));
+
+        // The first syscall writes 128 bytes. Subsequent calls beyond the
+        // file limit fail with EFBIG. Retrying the same prefix must not hang.
+        alarm(5);
+        if (ops.pwrite(handle, buf, sizeof(buf), 0) !=
+                Status::FILE_WRITE_SIZE_MISMATCH ||
+            ops.eof(handle) != 128 ||
+            ops.append(handle, buf, 1) != Status::FILE_WRITE_SIZE_MISMATCH) {
+            _exit(3);
+        }
+        alarm(0);
+        if (!ops.close(handle)) _exit(4);
+        delete handle;
+        _exit(0);
+    }
+
+    int status = 0;
+    const pid_t finished = waitpid(child, &status, 0);
+    TestSuite::clearTestFile(prefix);
+    CHK_EQ(child, finished);
+    CHK_EQ(0, status);
+    return 0;
+}
+#endif
 
 int fsync_test()
 {
@@ -323,6 +522,14 @@ int main(int argc, char** argv) {
     test.doTest("read write without open test", read_write_without_open_test);
     test.doTest("normal read write test", normal_read_write_test);
     test.doTest("file EOF test", eof_test);
+    test.doTest("read past EOF test", read_past_eof_test);
+    test.doTest("transfer all aligned resume test",
+                transfer_all_aligned_resume_test);
+    test.doTest("transfer all retry policy test",
+                transfer_all_retry_policy_test);
+#ifdef __linux__
+    test.doTest("partial write at the file size limit", partial_write_limit_test);
+#endif
     test.doTest("file fsync test", fsync_test);
     test.doTest("file exist test", exist_test);
     test.doTest("file remove test", remove_test);
