@@ -21,7 +21,9 @@ limitations under the License.
 #include "libjungle/params.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <iterator>
 #include <vector>
 
 #include <stdio.h>
@@ -1174,6 +1176,84 @@ int overwrite_seq_multi_log_files_test() {
     return 0;
 }
 
+enum class ManifestSeqField : size_t {
+    MIN = 1,
+    SYNCED = 3,
+};
+
+// Overwrite the 64-bit field at `offset` of a log manifest with
+// `num_log_files` entries, and fix up its CRC.
+int patch_manifest_u64(const std::string& path,
+                       size_t num_log_files,
+                       size_t offset,
+                       uint64_t value) {
+    std::ifstream input(path, std::ios::binary);
+    CHK_TRUE(input.good());
+    std::vector<char> buffer((std::istreambuf_iterator<char>(input)),
+                             std::istreambuf_iterator<char>());
+
+    const size_t HEADER_SIZE = 3 * sizeof(uint64_t) + sizeof(uint32_t);
+    const size_t ENTRY_SIZE = 4 * sizeof(uint64_t);
+    const size_t TRAILER_SIZE = sizeof(uint64_t) + 2 * sizeof(uint32_t);
+    CHK_EQ(HEADER_SIZE + num_log_files * ENTRY_SIZE + TRAILER_SIZE,
+           buffer.size());
+
+    uint64_t encoded = _enc64(value);
+    std::memcpy(buffer.data() + offset, &encoded, sizeof(encoded));
+    uint32_t crc = _enc32(crc32_8(
+        reinterpret_cast<const unsigned char*>(buffer.data()),
+        buffer.size() - sizeof(uint32_t), 0));
+    std::memcpy(buffer.data() + buffer.size() - sizeof(crc),
+                &crc, sizeof(crc));
+
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    CHK_TRUE(output.good());
+    output.write(buffer.data(), buffer.size());
+    CHK_TRUE(output.good());
+    return 0;
+}
+
+int patch_manifest_seq(const std::string& path,
+                       size_t num_log_files,
+                       size_t entry_index,
+                       ManifestSeqField field,
+                       uint64_t seq) {
+    CHK_TRUE(entry_index < num_log_files);
+    const size_t HEADER_SIZE = 3 * sizeof(uint64_t) + sizeof(uint32_t);
+    const size_t ENTRY_SIZE = 4 * sizeof(uint64_t);
+    size_t seq_offset = HEADER_SIZE + entry_index * ENTRY_SIZE +
+                        static_cast<size_t>(field) * sizeof(uint64_t);
+    return patch_manifest_u64(path, num_log_files, seq_offset, seq);
+}
+
+int patch_manifest_last_flushed_log(const std::string& path,
+                                    size_t num_log_files,
+                                    uint64_t log_num) {
+    // Header: max log file, last flushed log, last synced log, # files.
+    return patch_manifest_u64(path, num_log_files, sizeof(uint64_t), log_num);
+}
+
+int patch_manifest_tail_min_seq(const std::string& path,
+                                size_t num_log_files,
+                                uint64_t min_seq) {
+    CHK_TRUE(num_log_files > 0);
+    return patch_manifest_seq(path, num_log_files, num_log_files - 1,
+                              ManifestSeqField::MIN, min_seq);
+}
+
+// Steps (valid_minseq = false, log2 NIL/NIL):
+//   1. sync(true) through 450.
+//   2. setSN(451) rolls over to log2. addNewLogFile() stores the manifest
+//      before 451 is in log2, so log2 is NIL/NIL.
+//   3. sync(true) flushes and fsyncs log2 (451..455).
+//   4. Crash before that sync's manifest store.
+// valid_minseq = true (log2 451/NIL): between steps 2 and 3, another
+// manifest store runs after 451 is in log2's memtable, e.g. a concurrent
+// sync() that started before the rollover and covers only log1.
+// Needs: rollover (maxEntriesInLogFile / maxLogFileSize). 451/NIL also
+// needs sync() running concurrently with writes.
+// Realism: high. Rollover is part of normal operation, and the crash window
+// is the whole first sync() after it.
 int inconsistent_manifest_recovery_test(bool valid_minseq) {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
@@ -1197,14 +1277,14 @@ int inconsistent_manifest_recovery_test(bool valid_minseq) {
     jungle::DB* db;
     CHK_Z( jungle::DB::open(&db, filename, config) );
 
-    for (size_t ii = 1; ii <= 20; ++ii) {
+    for (size_t ii = 431; ii <= 450; ++ii) {
         std::string key_str = "k" + TestSuite::lzStr(8, ii);
         std::string val_str = "v" + TestSuite::lzStr(16, ii);
         CHK_Z( db->setSN( ii, jungle::KV(key_str, val_str) ) );
     }
     CHK_Z( db->sync(true) );
 
-    for (size_t ii = 21; ii <= 25; ++ii) {
+    for (size_t ii = 451; ii <= 455; ++ii) {
         std::string key_str = "k" + TestSuite::lzStr(8, ii);
         std::string val_str = "v" + TestSuite::lzStr(16, ii);
         CHK_Z( db->setSN( ii, jungle::KV(key_str, val_str) ) );
@@ -1216,38 +1296,17 @@ int inconsistent_manifest_recovery_test(bool valid_minseq) {
     CHK_Z( jungle::DB::close(db) );
 
     if (valid_minseq) {
-        // open `log0000_manifest_backup`, put `21` (8-byte big endian) at 0x64.
-        FILE* f = fopen((filename + "/log0000_manifest_backup").c_str(), "r+b");
-        fseek(f, 0x64, SEEK_SET);
-        uint64_t val = 21;
-        val = _enc64(val); // Convert to big endian
-        fwrite(&val, sizeof(val), 1, f);
-        fclose(f);
-
-        // Calculate CRC32 on data except for last 4-byte.
-        f = fopen((filename + "/log0000_manifest_backup").c_str(), "r+b");
-        fseek(f, 0, SEEK_SET);
-        fseek(f, 0, SEEK_END);
-        long file_size = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        std::vector<char> buffer(file_size - 4);
-        fread(buffer.data(), 1, buffer.size(), f);
-        uint32_t crc = crc32_8(
-            reinterpret_cast<const unsigned char*>(buffer.data()), buffer.size(), 0);
-        fseek(f, file_size - 4, SEEK_SET);
-        crc = _enc32(crc); // Convert to big endian
-        fwrite(&crc, sizeof(crc), 1, f);
-        fclose(f);
+        CHK_Z(patch_manifest_tail_min_seq(
+            filename + "/log0000_manifest_backup", 3, 451));
     }
 
-    // Revert manifest back to mimic crash and partial inconsistency.
     TestSuite::copyfile(filename + "/log0000_manifest_backup",
                         filename + "/log0000_manifest");
 
     CHK_Z( jungle::DB::open(&db, filename, config) );
 
-    // Even though manifest is inconsistent, log from 1 to 25 should be retrievable.
-    for (size_t ii = 1; ii <= 25; ++ii) {
+    // Even though manifest is inconsistent, 431 to 455 should be retrievable.
+    for (size_t ii = 431; ii <= 455; ++ii) {
         TestSuite::setInfo("ii = %zu", ii);
         std::string key_str = "k" + TestSuite::lzStr(8, ii);
         std::string val_str = "v" + TestSuite::lzStr(16, ii);
@@ -1256,8 +1315,8 @@ int inconsistent_manifest_recovery_test(bool valid_minseq) {
         CHK_Z( db->getSN( ii, kv_out ) );
     }
 
-    // Read seqnum 1 to 20 to as to purge memtable of log file 2.
-    for (size_t ii = 1; ii <= 20; ++ii) {
+    // Read 431 to 450 to allow the reclaimer to purge older memtables.
+    for (size_t ii = 431; ii <= 450; ++ii) {
         std::string key_str = "k" + TestSuite::lzStr(8, ii);
         std::string val_str = "v" + TestSuite::lzStr(16, ii);
         jungle::KV kv_out;
@@ -1268,15 +1327,15 @@ int inconsistent_manifest_recovery_test(bool valid_minseq) {
     // Sleep to allow log reclaimer to run.
     std::this_thread::sleep_for(std::chrono::seconds(2));
 
-    for (size_t ii = 21; ii <= 30; ++ii) {
+    for (size_t ii = 451; ii <= 460; ++ii) {
         std::string key_str = "k" + TestSuite::lzStr(8, ii);
         std::string val_str = "v" + TestSuite::lzStr(16, ii);
         CHK_Z( db->setSN( ii, jungle::KV(key_str, val_str) ) );
     }
     CHK_Z( db->sync(true) );
 
-    // All 30 logs should be there.
-    for (size_t ii = 1; ii <= 30; ++ii) {
+    // All 30 records should be there.
+    for (size_t ii = 431; ii <= 460; ++ii) {
         TestSuite::setInfo("ii = %zu", ii);
         std::string key_str = "k" + TestSuite::lzStr(8, ii);
         std::string val_str = "v" + TestSuite::lzStr(16, ii);
@@ -1288,8 +1347,8 @@ int inconsistent_manifest_recovery_test(bool valid_minseq) {
     CHK_Z( jungle::DB::close(db) );
     CHK_Z( jungle::DB::open(&db, filename, config) );
 
-    // All 30 logs should be there.
-    for (size_t ii = 1; ii <= 30; ++ii) {
+    // All 30 records should be there.
+    for (size_t ii = 431; ii <= 460; ++ii) {
         TestSuite::setInfo("ii = %zu", ii);
         std::string key_str = "k" + TestSuite::lzStr(8, ii);
         std::string val_str = "v" + TestSuite::lzStr(16, ii);
@@ -1300,6 +1359,1005 @@ int inconsistent_manifest_recovery_test(bool valid_minseq) {
 
     CHK_Z( jungle::DB::close(db) );
     CHK_Z( jungle::shutdown() );
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+int write_log_seq_range(jungle::DB* db, uint64_t first, uint64_t last) {
+    for (uint64_t seq = first; seq <= last; ++seq) {
+        CHK_Z(db->setSN(seq, jungle::KV(std::to_string(seq), "v")));
+    }
+    return 0;
+}
+
+struct ManifestEntry {
+    uint64_t min;
+    uint64_t synced;
+};
+
+int read_manifest_entries(const std::string& path,
+                          std::vector<ManifestEntry>& entries_out) {
+    std::ifstream input(path, std::ios::binary);
+    CHK_TRUE(input.good());
+    std::vector<char> buffer((std::istreambuf_iterator<char>(input)),
+                             std::istreambuf_iterator<char>());
+
+    const size_t HEADER_SIZE = 3 * sizeof(uint64_t) + sizeof(uint32_t);
+    const size_t ENTRY_SIZE = 4 * sizeof(uint64_t);
+    const size_t TRAILER_SIZE = sizeof(uint64_t) + 2 * sizeof(uint32_t);
+    CHK_GTEQ(buffer.size(), HEADER_SIZE + TRAILER_SIZE);
+
+    uint32_t num_files = 0;
+    std::memcpy(&num_files, buffer.data() + 3 * sizeof(uint64_t),
+                sizeof(num_files));
+    num_files = _dec32(num_files);
+    CHK_EQ(HEADER_SIZE + num_files * ENTRY_SIZE + TRAILER_SIZE,
+           buffer.size());
+
+    auto read64 = [&](size_t offset) {
+        uint64_t v = 0;
+        std::memcpy(&v, buffer.data() + offset, sizeof(v));
+        return _dec64(v);
+    };
+    entries_out.clear();
+    for (size_t ii = 0; ii < num_files; ++ii) {
+        size_t base = HEADER_SIZE + ii * ENTRY_SIZE;
+        entries_out.push_back({read64(base + sizeof(uint64_t)),
+                               read64(base + 3 * sizeof(uint64_t))});
+    }
+    return 0;
+}
+
+int check_manifest_entries(const std::string& path,
+                           const std::vector<ManifestEntry>& expected) {
+    std::vector<ManifestEntry> actual;
+    CHK_Z(read_manifest_entries(path, actual));
+    CHK_EQ(expected.size(), actual.size());
+    for (size_t ii = 0; ii < expected.size(); ++ii) {
+        TestSuite::setInfo("%s, entry %zu", path.c_str(), ii);
+        CHK_EQ(expected[ii].min, actual[ii].min);
+        CHK_EQ(expected[ii].synced, actual[ii].synced);
+    }
+    return 0;
+}
+
+std::string log_file_path(const std::string& db_path, size_t file_num) {
+    char name[32];
+    snprintf(name, sizeof(name), "/log0000_%08zu", file_num);
+    return db_path + name;
+}
+
+struct SeqRange {
+    uint64_t first;
+    uint64_t last;
+};
+
+int check_seq_ranges(jungle::DB* db, const std::vector<SeqRange>& ranges) {
+    for (const SeqRange& range : ranges) {
+        for (uint64_t seq = range.first; seq <= range.last; ++seq) {
+            TestSuite::setInfo("seq %llu", static_cast<unsigned long long>(seq));
+            jungle::KV kv_out;
+            jungle::KV::Holder h(kv_out);
+            CHK_Z(db->getSN(seq, kv_out));
+        }
+    }
+    return 0;
+}
+
+struct DBCloser {
+    jungle::DB*& db;
+    ~DBCloser() {
+        if (db) jungle::DB::close(db);
+        db = nullptr;
+    }
+};
+
+jungle::DBConfig manifest_crash_config() {
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.logSectionOnly = true;
+    config.logFileTtl_sec = 600;
+    config.allowOverwriteSeqNum = true;
+    config.maxEntriesInLogFile = 6;
+    return config;
+}
+
+int init_manifest_crash_test() {
+    jungle::GlobalConfig g_config;
+    g_config.numFlusherThreads = 0;
+    g_config.numCompactorThreads = 0;
+    g_config.numTableWriters = 0;
+    CHK_Z(jungle::init(g_config));
+    return 0;
+}
+
+// Put back the manifest captured at the crash point. The data files
+// were fsynced after it was captured, but its update never made it.
+int restore_crash_manifest(const std::string& db_path,
+                           const std::string& snapshot) {
+    CHK_Z(TestSuite::copyfile(snapshot, db_path + "/log0000_manifest"));
+    CHK_Z(TestSuite::copyfile(snapshot, db_path + "/log0000_manifest.bak"));
+    return 0;
+}
+
+// Recovery must keep every log file with records, return all fsynced records,
+// persist a manifest aligned with the log files, and keep accepting writes.
+int verify_manifest_crash_recovery(const std::string& db_path,
+                                   const jungle::DBConfig& config,
+                                   size_t num_log_files,
+                                   const std::vector<SeqRange>& expected_seqs,
+                                   uint64_t expected_max,
+                                   const std::vector<ManifestEntry>& expected_manifest) {
+    jungle::DB* db = nullptr;
+    DBCloser closer{db};
+    CHK_Z(jungle::DB::open(&db, db_path, config));
+
+    for (size_t ii = 0; ii < num_log_files; ++ii) {
+        CHK_TRUE(TestSuite::exist(log_file_path(db_path, ii)));
+    }
+    uint64_t max_seq = 0;
+    CHK_Z(db->getMaxSeqNum(max_seq));
+    CHK_EQ(expected_max, max_seq);
+    CHK_Z(check_seq_ranges(db, expected_seqs));
+    for (const char* suffix : {"", ".bak"}) {
+        CHK_Z(check_manifest_entries(db_path + "/log0000_manifest" + suffix,
+                                     expected_manifest));
+    }
+
+    CHK_Z(write_log_seq_range(db, expected_max + 1, expected_max + 3));
+    CHK_Z(db->sync(true));
+    CHK_Z(jungle::DB::close(db));
+    db = nullptr;
+
+    CHK_Z(jungle::DB::open(&db, db_path, config));
+    std::vector<SeqRange> all_seqs = expected_seqs;
+    all_seqs.push_back({expected_max + 1, expected_max + 3});
+    CHK_Z(check_seq_ranges(db, all_seqs));
+    CHK_Z(db->getMaxSeqNum(max_seq));
+    CHK_EQ(expected_max + 3, max_seq);
+    return 0;
+}
+
+// Crash after fsyncing the last log file but before its manifest update.
+// Steps:
+//   1. sync(true) through 453. Manifest has log1 451/453.
+//   2. setSN(454..456), no rollover.
+//   3. sync(true) flushes and fsyncs log1 through 456.
+//   4. Crash before that sync's manifest store.
+// Needs: nothing beyond defaults.
+// With skipManifestSync = true, step 3 skips the manifest store, so this is
+// the normal on-disk state until the next rollover or close.
+// Realism: high with skipManifestSync. Otherwise medium: the crash must hit
+// the window between the file fsync and the manifest write inside one sync().
+int manifest_crash_stale_synced_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    const jungle::DBConfig config = manifest_crash_config();
+    const std::string snapshot = filename + "/crash_manifest";
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_Z(write_log_seq_range(db, 445, 450));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 451, 453));
+        CHK_Z(db->sync(true));
+        CHK_Z(TestSuite::copyfile(filename + "/log0000_manifest", snapshot));
+        CHK_Z(write_log_seq_range(db, 454, 456));
+        CHK_Z(db->sync(true));
+    }
+    CHK_Z(check_manifest_entries(snapshot, {{445, 450}, {451, 453}}));
+    CHK_Z(restore_crash_manifest(filename, snapshot));
+
+    CHK_Z(verify_manifest_crash_recovery(
+        filename, config, 2, {{445, 456}}, 456,
+        {{445, 450}, {451, 456}}));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// Rollover to log2 persists the manifest with log1's stale in-memory synced seq.
+// Crash after fsyncing log1 and log2 but before the manifest update.
+// Steps:
+//   1. sync(true) through 453. Manifest has log1 451/453.
+//   2. setSN(454..456) fills log1. setSN(457) rolls over to log2, and
+//      addNewLogFile() stores the manifest (no fsync) with log1 still at
+//      451/453 and log2 NIL/NIL.
+//   3. setSN(458..460).
+//   4. sync(true) flushes and fsyncs log1 (454..456) and log2 (457..460).
+//   5. Crash before that sync's manifest store.
+// Needs: rollover (maxEntriesInLogFile / maxLogFileSize) with no sync between
+// the last write to log1 and the rollover, and skipManifestSync = false (with
+// true, step 2 stores nothing and log2 is missing from the manifest).
+// Realism: high. Every rollover writes this manifest, and the crash window
+// is the whole first sync() after it, including the fsync of both files.
+int manifest_crash_stale_before_data_tail_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    const jungle::DBConfig config = manifest_crash_config();
+    const std::string snapshot = filename + "/crash_manifest";
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_Z(write_log_seq_range(db, 445, 450));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 451, 453));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 454, 457));
+        CHK_Z(TestSuite::copyfile(filename + "/log0000_manifest", snapshot));
+        CHK_Z(write_log_seq_range(db, 458, 460));
+        CHK_Z(db->sync(true));
+    }
+    CHK_Z(check_manifest_entries(
+        snapshot, {{445, 450}, {451, 453},
+                   {jungle::NOT_INITIALIZED, jungle::NOT_INITIALIZED}}));
+    CHK_Z(restore_crash_manifest(filename, snapshot));
+
+    CHK_Z(verify_manifest_crash_recovery(
+        filename, config, 3, {{445, 460}}, 460,
+        {{445, 450}, {451, 456}, {457, 460}}));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// Same as above, but crash after fsyncing log1 and before flushing log2.
+// Steps:
+//   1-3. Same as above, up to the rollover to log2.
+//   4.   sync(true) flushes and fsyncs log1 (454..456).
+//   5.   Crash before it flushes log2, so log2 has only its header.
+// zero_length_last = true: log2's header never reached the disk either.
+// create() does not fsync the header, so this needs power loss; after a
+// process kill the header is already in the page cache.
+// Needs: same as above.
+// Realism: high. Same trigger as above; the crash lands earlier in the same
+// sync(). Zero-length: medium, power loss only.
+int manifest_crash_stale_before_empty_tail_test(bool zero_length_last) {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    const jungle::DBConfig config = manifest_crash_config();
+    const std::string snapshot = filename + "/crash_manifest";
+    const std::string last_log = log_file_path(filename, 2);
+    const std::string empty_last_log = filename + "/crash_last_log";
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_Z(write_log_seq_range(db, 445, 450));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 451, 453));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 454, 457));
+        CHK_Z(TestSuite::copyfile(filename + "/log0000_manifest", snapshot));
+        CHK_Z(TestSuite::copyfile(last_log, empty_last_log));
+        CHK_Z(db->sync(true));
+    }
+    CHK_Z(check_manifest_entries(
+        snapshot, {{445, 450}, {451, 453},
+                   {jungle::NOT_INITIALIZED, jungle::NOT_INITIALIZED}}));
+    CHK_Z(restore_crash_manifest(filename, snapshot));
+    CHK_Z(TestSuite::copyfile(empty_last_log, last_log));
+    if (zero_length_last) {
+        std::ofstream empty_file(last_log, std::ios::binary | std::ios::trunc);
+        CHK_TRUE(empty_file.good());
+    }
+
+    // The empty log2 is removed: the next write rolls over to a new file
+    // starting at 457, which would otherwise share its start seq.
+    CHK_Z(verify_manifest_crash_recovery(
+        filename, config, 2, {{445, 456}}, 456,
+        {{445, 450}, {451, 456}}));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// Two rollovers between syncs leave two stale entries before the tail.
+// Steps:
+//   1. sync(true) through 453.
+//   2. setSN(454..463) with no sync. The rollover to log2 at 457 stores
+//      log1 451/453, log2 NIL/NIL. The rollover to log3 at 463 stores
+//      log1 451/453, log2 457/NIL (min from its memtable), log3 NIL/NIL.
+//   3. setSN(464..465).
+//   4. sync(true) flushes and fsyncs log1..log3.
+//   5. Crash before that sync's manifest store.
+// Needs: more than one log file's worth of writes between two syncs, e.g. a
+// large append batch or a sync() stalled on a slow fsync.
+// Realism: medium. Depends on file size vs. sync frequency; rarer with
+// larger log files.
+int manifest_crash_stale_across_rollovers_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    const jungle::DBConfig config = manifest_crash_config();
+    const std::string snapshot = filename + "/crash_manifest";
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_Z(write_log_seq_range(db, 445, 450));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 451, 453));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 454, 463));
+        CHK_Z(TestSuite::copyfile(filename + "/log0000_manifest", snapshot));
+        CHK_Z(write_log_seq_range(db, 464, 465));
+        CHK_Z(db->sync(true));
+    }
+    CHK_Z(check_manifest_entries(
+        snapshot, {{445, 450}, {451, 453}, {457, jungle::NOT_INITIALIZED},
+                   {jungle::NOT_INITIALIZED, jungle::NOT_INITIALIZED}}));
+    CHK_Z(restore_crash_manifest(filename, snapshot));
+
+    CHK_Z(verify_manifest_crash_recovery(
+        filename, config, 4, {{445, 465}}, 465,
+        {{445, 450}, {451, 456}, {457, 462}, {463, 465}}));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// Overwriting without rollback appends a lower seq, so the last
+// record in the file is not the highest seq.
+// Steps (unsynced_log = false, log1 451/453):
+//   1. sync(true) through 453.
+//   2. setSN(454..456), then setSN(453) again without rollback.
+//   3. sync(true) appends 453', 454..456 to log1 and fsyncs it.
+//   4. Crash before that sync's manifest store.
+// unsynced_log = true (log1 NIL/NIL): the rollover to log1 stores NIL/NIL.
+// 451..456 and the overwrite of 453 are all flushed by one sync(true), so
+// the file has 451..456 with the new 453. Crash before its manifest store.
+// Needs: allowOverwriteSeqNum = true and a caller that overwrites without
+// rolling back first.
+// Realism: low. A caller usually calls rollback() before overwriting, which
+// truncates the file. The rollback may be skipped if getMaxSeqNum() is below
+// the overwritten seq, e.g. when a stale manifest hides synced records.
+int manifest_crash_overwrite_test(bool unsynced_log) {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    const jungle::DBConfig config = manifest_crash_config();
+    const std::string snapshot = filename + "/crash_manifest";
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_Z(write_log_seq_range(db, 445, 450));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 451, 453));
+        if (!unsynced_log) {
+            CHK_Z(db->sync(true));
+            CHK_Z(TestSuite::copyfile(filename + "/log0000_manifest", snapshot));
+        }
+        CHK_Z(write_log_seq_range(db, 454, 456));
+        CHK_Z(db->setSN(453, jungle::KV("453", "overwritten")));
+        if (unsynced_log) {
+            CHK_Z(TestSuite::copyfile(filename + "/log0000_manifest", snapshot));
+        }
+        CHK_Z(db->sync(true));
+    }
+    if (unsynced_log) {
+        CHK_Z(check_manifest_entries(
+            snapshot, {{445, 450},
+                       {jungle::NOT_INITIALIZED, jungle::NOT_INITIALIZED}}));
+    } else {
+        CHK_Z(check_manifest_entries(snapshot, {{445, 450}, {451, 453}}));
+    }
+    CHK_Z(restore_crash_manifest(filename, snapshot));
+
+    CHK_Z(verify_manifest_crash_recovery(
+        filename, config, 2, {{445, 456}}, 456,
+        {{445, 450}, {451, 456}}));
+
+    jungle::DB* db = nullptr;
+    DBCloser closer{db};
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    jungle::KV kv_out;
+    jungle::KV::Holder h(kv_out);
+    CHK_Z(db->getSN(453, kv_out));
+    CHK_EQ(std::string("overwritten"), kv_out.value.toString());
+    CHK_Z(jungle::DB::close(db));
+    db = nullptr;
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// Seq numbers may skip at rollover (e.g. a log compaction marker),
+// so log2's first seq does not prove where log1 ends.
+// Steps:
+//   1. sync(true) through 453.
+//   2. setSN(454..456) fills log1. setSN(470) skips 457..469 and rolls over
+//      to log2 (start seq 457). The rollover stores log1 451/453, log2 NIL/NIL.
+//   3. setSN(471..473). sync(true) flushes and fsyncs log1 and log2.
+//   4. Crash before that sync's manifest store.
+// Needs: rollover plus a caller that skips seqs, e.g. one that writes a
+// marker at a higher seq to catch up with a snapshot, then calls sync(true)
+// and purges the logs up to that marker.
+// Realism: low. The skip must land on a file boundary, and the logs before
+// the marker are usually purged right after the sync. The test mainly checks
+// that a gap is not treated as corruption.
+int manifest_crash_seq_gap_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    const jungle::DBConfig config = manifest_crash_config();
+    const std::string snapshot = filename + "/crash_manifest";
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_Z(write_log_seq_range(db, 445, 450));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 451, 453));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 454, 456));
+        CHK_Z(write_log_seq_range(db, 470, 470));
+        CHK_Z(TestSuite::copyfile(filename + "/log0000_manifest", snapshot));
+        CHK_Z(write_log_seq_range(db, 471, 473));
+        CHK_Z(db->sync(true));
+    }
+    CHK_Z(check_manifest_entries(
+        snapshot, {{445, 450}, {451, 453},
+                   {jungle::NOT_INITIALIZED, jungle::NOT_INITIALIZED}}));
+    CHK_Z(restore_crash_manifest(filename, snapshot));
+
+    CHK_Z(verify_manifest_crash_recovery(
+        filename, config, 3, {{445, 456}, {470, 473}}, 473,
+        {{445, 450}, {451, 456}, {470, 473}}));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+int manifest_crash_missing_synced_prefix_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+
+    jungle::GlobalConfig g_config;
+    g_config.numFlusherThreads = 0;
+    g_config.numCompactorThreads = 0;
+    g_config.numTableWriters = 0;
+    CHK_Z(jungle::init(g_config));
+
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.logSectionOnly = true;
+    config.logFileTtl_sec = 600;
+    config.allowOverwriteSeqNum = true;
+    config.maxEntriesInLogFile = 6;
+
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(write_log_seq_range(db, 445, 450));
+    CHK_Z(db->sync(true));
+    CHK_Z(write_log_seq_range(db, 451, 453));
+    CHK_Z(db->sync(true));
+
+    const std::string last_log = filename + "/log0000_00000001";
+    const std::string short_log = filename + "/log_through_453";
+    CHK_Z(TestSuite::copyfile(last_log, short_log));
+    CHK_Z(write_log_seq_range(db, 454, 456));
+    CHK_Z(db->sync(true));
+    CHK_Z(jungle::DB::close(db));
+
+    CHK_Z(TestSuite::copyfile(short_log, last_log));
+    const jungle::Status recovery = jungle::DB::open(&db, filename, config);
+    CHK_EQ(jungle::Status::FILE_CORRUPTION, recovery.getValue());
+    CHK_TRUE(TestSuite::exist(last_log));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// A partial record after the last complete one in the last log file.
+// Steps (stale_manifest = true, log1 451/NIL):
+//   1. sync(true) through 450. setSN(451..456) rolls over to log1 at 451.
+//   2. A manifest store runs after 451 is in log1's memtable (see
+//      inconsistent manifest test).
+//   3. sync(true) is killed while flushing log1: 451..456 are written, and
+//      the bytes after them (e.g. the flush marker) are cut short. No
+//      manifest store follows.
+// stale_manifest = false (log1 451/456): 451..456 were synced and the
+// manifest was stored. A later flush into log1 (not yet full) is cut short.
+// Needs: a partial write. With direct I/O off, each record field is a
+// separate pwrite, so a process kill mid-flush can leave one. Power loss can
+// leave one in the unfsynced tail. With direct I/O on, writes go out in
+// aligned buffer chunks; whether a kill leaves a partial record is unverified.
+// Realism: medium. Power loss with an unfsynced tail: high.
+int manifest_crash_incomplete_tail_test(bool stale_manifest) {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+
+    jungle::GlobalConfig g_config;
+    g_config.numFlusherThreads = 0;
+    g_config.numCompactorThreads = 0;
+    g_config.numTableWriters = 0;
+    CHK_Z(jungle::init(g_config));
+
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    // Direct-I/O padding would hide the deliberately incomplete trailing byte.
+    config.directIoOpt.enabled = false;
+    config.logSectionOnly = true;
+    config.logFileTtl_sec = 600;
+    config.allowOverwriteSeqNum = true;
+    config.maxEntriesInLogFile = 6;
+
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(write_log_seq_range(db, 445, 450));
+    CHK_Z(db->sync(true));
+    CHK_Z(write_log_seq_range(db, 451, 456));
+    const std::string old_manifest = filename + "/manifest_before_tail_sync";
+    CHK_Z(TestSuite::copyfile(filename + "/log0000_manifest", old_manifest));
+    CHK_Z(db->sync(true));
+    CHK_Z(jungle::DB::close(db));
+
+    const size_t HEADER_SIZE = 3 * sizeof(uint64_t) + sizeof(uint32_t);
+    const size_t ENTRY_SIZE = 4 * sizeof(uint64_t);
+    std::ifstream saved_manifest(old_manifest, std::ios::binary);
+    CHK_TRUE(saved_manifest.good());
+    saved_manifest.seekg(HEADER_SIZE + ENTRY_SIZE + sizeof(uint64_t));
+    uint64_t min_seq = 0;
+    uint64_t synced_seq = 0;
+    saved_manifest.read(reinterpret_cast<char*>(&min_seq), sizeof(min_seq));
+    saved_manifest.seekg(sizeof(uint64_t), std::ios::cur);
+    saved_manifest.read(reinterpret_cast<char*>(&synced_seq),
+                        sizeof(synced_seq));
+    CHK_TRUE(saved_manifest.good());
+    saved_manifest.close();
+    CHK_EQ(jungle::NOT_INITIALIZED, min_seq);
+    CHK_EQ(jungle::NOT_INITIALIZED, synced_seq);
+
+    if (stale_manifest) {
+        CHK_Z(patch_manifest_tail_min_seq(old_manifest, 2, 451));
+        CHK_Z(TestSuite::copyfile(old_manifest, filename + "/log0000_manifest"));
+        CHK_Z(TestSuite::copyfile(old_manifest, filename + "/log0000_manifest.bak"));
+    }
+    const std::string log_file = filename + "/log0000_00000001";
+    std::ofstream tail(log_file, std::ios::binary | std::ios::app);
+    CHK_TRUE(tail.good());
+    tail.put('\0');
+    tail.close();
+    CHK_TRUE(tail.good());
+
+    jungle::Status recovery = jungle::DB::open(&db, filename, config);
+    bool readable = true;
+    if (recovery) {
+        for (uint64_t seq = 451; seq <= 456; ++seq) {
+            jungle::KV kv_out;
+            jungle::KV::Holder h(kv_out);
+            if (!db->getSN(seq, kv_out)) {
+                readable = false;
+                break;
+            }
+        }
+        CHK_Z(jungle::DB::close(db));
+    }
+    const bool log_file_present = TestSuite::exist(log_file);
+    CHK_Z(jungle::shutdown());
+
+    TestSuite::setInfo("recovery status %d, log file present %d, readable %d",
+                       static_cast<int>(recovery), log_file_present, readable);
+    CHK_TRUE(log_file_present);
+    CHK_TRUE(!recovery || readable);
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+int read_file(const std::string& path, std::vector<char>& data_out) {
+    std::ifstream input(path, std::ios::binary);
+    CHK_TRUE(input.good());
+    data_out.assign(std::istreambuf_iterator<char>(input),
+                    std::istreambuf_iterator<char>());
+    return 0;
+}
+
+int write_file(const std::string& path, const char* data, size_t size) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    CHK_TRUE(output.good());
+    output.write(data, size);
+    output.close();
+    CHK_TRUE(output.good());
+    return 0;
+}
+
+// Crash during recovery, between persisting the aligned manifest and
+// truncating the last log file that ends with a partial record.
+// Steps:
+//   1. sync(true) through 456. Manifest has log1 451/456.
+//   2. Power loss drops the end of log1, leaving 451..453 and a partial 454.
+//   3. Recovery aligns log1 to 451/453 and stores the manifest.
+//   4. Crash before log1 is truncated.
+// Truncating before step 3 would leave log1 ending cleanly at 453 with the
+// manifest still promising 456, so the next open would fail.
+int manifest_crash_during_recovery_truncation_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    jungle::DBConfig config = manifest_crash_config();
+    // Direct-I/O padding would hide the partial record.
+    config.directIoOpt.enabled = false;
+
+    const std::string log1 = log_file_path(filename, 1);
+    const std::string manifest = filename + "/log0000_manifest";
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(write_log_seq_range(db, 445, 450));
+    CHK_Z(db->sync(true));
+    CHK_Z(write_log_seq_range(db, 451, 453));
+    CHK_Z(db->sync(true));
+    std::vector<char> log1_upto_453;
+    CHK_Z(read_file(log1, log1_upto_453));
+    CHK_Z(write_log_seq_range(db, 454, 456));
+    CHK_Z(db->sync(true));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(check_manifest_entries(manifest, {{445, 450}, {451, 456}}));
+
+    std::vector<char> log1_data;
+    CHK_Z(read_file(log1, log1_data));
+    const size_t torn_size = log1_upto_453.size() + 5;
+    CHK_GT(log1_data.size(), torn_size);
+    CHK_Z(write_file(log1, log1_data.data(), torn_size));
+
+    // Capture the files at the crash point.
+    const std::string snapshot = filename + "/crash_";
+    int num_cb_calls = 0;
+    int cb_status = 0;
+    jungle::DebugParams dp;
+    dp.logRecoveryTruncateCb =
+        [&](const jungle::DebugParams::GenericCbParams&) {
+            num_cb_calls++;
+            for (const std::string& name : {log1, manifest,
+                                            manifest + ".bak"}) {
+                std::string dst = snapshot + name.substr(filename.size() + 1);
+                cb_status |= TestSuite::copyfile(name, dst);
+            }
+        };
+    jungle::DB::setDebugParams(dp);
+    jungle::DB::enableDebugCallbacks(true);
+    jungle::Status s = jungle::DB::open(&db, filename, config);
+    jungle::DB::enableDebugCallbacks(false);
+    CHK_Z(s);
+    CHK_EQ(1, num_cb_calls);
+    CHK_Z(cb_status);
+    CHK_Z(check_seq_ranges(db, {{445, 453}}));
+    CHK_Z(jungle::DB::close(db));
+
+    // The aligned manifest was persisted before truncation.
+    std::vector<char> snapshot_log1;
+    CHK_Z(read_file(snapshot + "log0000_00000001", snapshot_log1));
+    CHK_EQ(torn_size, snapshot_log1.size());
+    for (const char* suffix : {"", ".bak"}) {
+        CHK_Z(check_manifest_entries(snapshot + "log0000_manifest" + suffix,
+                                     {{445, 450}, {451, 453}}));
+    }
+
+    // Recover again from the crash point.
+    CHK_Z(TestSuite::copyfile(snapshot + "log0000_00000001", log1));
+    CHK_Z(TestSuite::copyfile(snapshot + "log0000_manifest", manifest));
+    CHK_Z(TestSuite::copyfile(snapshot + "log0000_manifest.bak",
+                              manifest + ".bak"));
+    CHK_Z(verify_manifest_crash_recovery(filename, config, 2,
+                                         {{445, 453}}, 453,
+                                         {{445, 450}, {451, 453}}));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// Log files that cannot be aligned with the manifest without losing synced
+// records. By default, the open fails and leaves the files as they are.
+// With `truncateInconsecutiveLogs`, the corrupted file and all later files
+// are dropped, and the rest is recovered.
+int verify_corrupted_log_recovery(const std::string& db_path,
+                                  bool drop_corrupted,
+                                  size_t num_log_files,
+                                  size_t num_kept_files,
+                                  const std::vector<SeqRange>& kept_seqs,
+                                  uint64_t kept_max,
+                                  const std::vector<ManifestEntry>& kept_manifest) {
+    jungle::DBConfig config = manifest_crash_config();
+    config.directIoOpt.enabled = false;
+    if (!drop_corrupted) {
+        jungle::DB* db = nullptr;
+        jungle::Status s = jungle::DB::open(&db, db_path, config);
+        CHK_EQ(jungle::Status::FILE_CORRUPTION, s.getValue());
+        for (size_t ii = 0; ii < num_log_files; ++ii) {
+            CHK_TRUE(TestSuite::exist(log_file_path(db_path, ii)));
+        }
+        return 0;
+    }
+
+    config.truncateInconsecutiveLogs = true;
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, db_path, config));
+        for (size_t ii = num_kept_files; ii < num_log_files; ++ii) {
+            CHK_FALSE(TestSuite::exist(log_file_path(db_path, ii)));
+        }
+    }
+    CHK_Z(verify_manifest_crash_recovery(db_path, config, num_kept_files,
+                                         kept_seqs, kept_max, kept_manifest));
+    return 0;
+}
+
+// The last log file lost synced records, but ends cleanly.
+// Manifest: log1 451/456. Physical log: log1 451..453.
+int corrupted_log_lost_synced_test(bool drop_corrupted) {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    jungle::DBConfig config = manifest_crash_config();
+    config.directIoOpt.enabled = false;
+
+    const std::string log1 = log_file_path(filename, 1);
+    const std::string short_log = filename + "/log_through_453";
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_Z(write_log_seq_range(db, 445, 450));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 451, 453));
+        CHK_Z(db->sync(true));
+        CHK_Z(TestSuite::copyfile(log1, short_log));
+        CHK_Z(write_log_seq_range(db, 454, 456));
+        CHK_Z(db->sync(true));
+    }
+    CHK_Z(TestSuite::copyfile(short_log, log1));
+
+    CHK_Z(verify_corrupted_log_recovery(filename, drop_corrupted, 2, 1,
+                                        {{445, 450}}, 450, {{445, 450}}));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// A log file is torn before the end of the log.
+// Manifest: log1 451/453, log2 NIL/NIL (stored at the rollover).
+// Physical log: log1 451..453 and a partial 454, log2 457..460.
+int corrupted_log_torn_before_end_test(bool drop_corrupted) {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    jungle::DBConfig config = manifest_crash_config();
+    config.directIoOpt.enabled = false;
+
+    const std::string log1 = log_file_path(filename, 1);
+    const std::string snapshot = filename + "/crash_manifest";
+    std::vector<char> log1_upto_453;
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_Z(write_log_seq_range(db, 445, 450));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 451, 453));
+        CHK_Z(db->sync(true));
+        CHK_Z(read_file(log1, log1_upto_453));
+        CHK_Z(write_log_seq_range(db, 454, 457));
+        CHK_Z(TestSuite::copyfile(filename + "/log0000_manifest", snapshot));
+        CHK_Z(write_log_seq_range(db, 458, 460));
+        CHK_Z(db->sync(true));
+    }
+    CHK_Z(restore_crash_manifest(filename, snapshot));
+    std::vector<char> log1_data;
+    CHK_Z(read_file(log1, log1_data));
+    const size_t torn_size = log1_upto_453.size() + 5;
+    CHK_GT(log1_data.size(), torn_size);
+    CHK_Z(write_file(log1, log1_data.data(), torn_size));
+
+    CHK_Z(verify_corrupted_log_recovery(filename, drop_corrupted, 3, 1,
+                                        {{445, 450}}, 450, {{445, 450}}));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// The next log file starts before the end of the previous one.
+// Manifest: log1 451/456, log2 457/460.
+// Physical log: log1 451..456, log2 455..460 (copied from another DB).
+// The next file does not follow, so it is the one dropped.
+int corrupted_log_overlap_test(bool drop_corrupted) {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    jungle::DBConfig config = manifest_crash_config();
+    config.directIoOpt.enabled = false;
+
+    const std::string other = filename + "_other";
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, other, config));
+        CHK_Z(write_log_seq_range(db, 443, 460));
+        CHK_Z(db->sync(true));
+    }
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_Z(write_log_seq_range(db, 445, 460));
+        CHK_Z(db->sync(true));
+    }
+    CHK_Z(check_manifest_entries(filename + "/log0000_manifest",
+                                 {{445, 450}, {451, 456}, {457, 460}}));
+    CHK_Z(check_manifest_entries(other + "/log0000_manifest",
+                                 {{443, 448}, {449, 454}, {455, 460}}));
+    CHK_Z(TestSuite::copyfile(log_file_path(other, 2),
+                              log_file_path(filename, 2)));
+
+    CHK_Z(verify_corrupted_log_recovery(filename, drop_corrupted, 3, 2,
+                                        {{445, 456}}, 456,
+                                        {{445, 450}, {451, 456}}));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// The only log file lost synced records: every log file is dropped,
+// and recovery starts from an empty log, same as the old behavior.
+// Manifest: log0 445/450. Physical log: log0 445..448.
+int corrupted_log_drop_all_test(bool drop_corrupted) {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    jungle::DBConfig config = manifest_crash_config();
+    config.directIoOpt.enabled = false;
+
+    const std::string log0 = log_file_path(filename, 0);
+    const std::string short_log = filename + "/log_through_448";
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_Z(write_log_seq_range(db, 445, 448));
+        CHK_Z(db->sync(true));
+        CHK_Z(TestSuite::copyfile(log0, short_log));
+        CHK_Z(write_log_seq_range(db, 449, 450));
+        CHK_Z(db->sync(true));
+    }
+    CHK_Z(TestSuite::copyfile(short_log, log0));
+
+    if (!drop_corrupted) {
+        CHK_Z(verify_corrupted_log_recovery(filename, false, 1, 0, {}, 0, {}));
+    } else {
+        config.truncateInconsecutiveLogs = true;
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        // Empty log.
+        uint64_t max_seq = 0;
+        CHK_EQ(jungle::Status::LOG_NOT_EXIST,
+               db->getMaxSeqNum(max_seq).getValue());
+        jungle::KV kv_out;
+        jungle::KV::Holder h(kv_out);
+        CHK_FALSE(db->getSN(445, kv_out));
+
+        CHK_Z(write_log_seq_range(db, 1, 3));
+        CHK_Z(db->sync(true));
+        CHK_Z(jungle::DB::close(db));
+        db = nullptr;
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_Z(check_seq_ranges(db, {{1, 3}}));
+    }
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// Writes 445..456 over log0 and log1 (log1 is the last flushed log),
+// and cuts log1 back to 451..453 so that it lost synced records.
+// flush = true: flush through 452, which removes log0 from the manifest.
+// flush = false: keep log0 in the manifest, and only set the last flushed
+// log to log1, as if log0 were left behind.
+int prepare_lost_synced_flushed_log(const std::string& db_path,
+                                    const jungle::DBConfig& config,
+                                    bool flush) {
+    const std::string log1 = log_file_path(db_path, 1);
+    const std::string short_log = db_path + "/log_through_453";
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, db_path, config));
+        CHK_Z(write_log_seq_range(db, 445, 450));
+        CHK_Z(db->sync(true));
+        CHK_Z(write_log_seq_range(db, 451, 453));
+        CHK_Z(db->sync(true));
+        CHK_Z(TestSuite::copyfile(log1, short_log));
+        CHK_Z(write_log_seq_range(db, 454, 456));
+        CHK_Z(db->sync(true));
+        if (flush) {
+            CHK_Z(db->flushLogs(jungle::FlushOptions(), 452));
+        }
+    }
+    CHK_Z(TestSuite::copyfile(short_log, log1));
+
+    const std::string manifest = db_path + "/log0000_manifest";
+    if (flush) {
+        CHK_Z(check_manifest_entries(manifest, {{451, 456}}));
+    } else {
+        CHK_Z(check_manifest_entries(manifest, {{445, 450}, {451, 456}}));
+        for (const char* suffix : {"", ".bak"}) {
+            CHK_Z(patch_manifest_last_flushed_log(manifest + suffix, 2, 1));
+        }
+    }
+    return 0;
+}
+
+// The last flushed log file is dropped, and an earlier file is kept.
+// The last flushed log should move back to the kept file; otherwise,
+// the next open skips it and loses its records.
+// Manifest: log0 445/450, log1 451/456, last flushed log1.
+// Physical log: log0 445..450, log1 451..453.
+int corrupted_log_drop_last_flushed_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    jungle::DBConfig config = manifest_crash_config();
+    config.directIoOpt.enabled = false;
+    config.truncateInconsecutiveLogs = true;
+
+    CHK_Z(prepare_lost_synced_flushed_log(filename, config, false));
+    {
+        jungle::DB* db = nullptr;
+        DBCloser closer{db};
+        CHK_Z(jungle::DB::open(&db, filename, config));
+        CHK_FALSE(TestSuite::exist(log_file_path(filename, 1)));
+    }
+    CHK_Z(verify_manifest_crash_recovery(filename, config, 1,
+                                         {{445, 450}}, 450, {{445, 450}}));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+// The first log file is the last flushed one and is dropped, so every
+// log file is dropped. Recovery should start from a new log 0 as if
+// nothing had been flushed or synced, and keep the writes after it.
+// Manifest: log1 451/456, last flushed log1 (log0 removed by the flush).
+// Physical log: log1 451..453.
+int corrupted_log_drop_all_flushed_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    CHK_Z(init_manifest_crash_test());
+    jungle::DBConfig config = manifest_crash_config();
+    config.directIoOpt.enabled = false;
+    config.truncateInconsecutiveLogs = true;
+
+    CHK_Z(prepare_lost_synced_flushed_log(filename, config, true));
+
+    jungle::DB* db = nullptr;
+    DBCloser closer{db};
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_FALSE(TestSuite::exist(log_file_path(filename, 1)));
+    uint64_t max_seq = 0;
+    CHK_EQ(jungle::Status::LOG_NOT_EXIST,
+           db->getMaxSeqNum(max_seq).getValue());
+
+    // More than one log file, to check the next log file number.
+    CHK_Z(write_log_seq_range(db, 1, 9));
+    CHK_Z(db->sync(true));
+    CHK_Z(jungle::DB::close(db));
+    db = nullptr;
+
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(check_seq_ranges(db, {{1, 9}}));
+    CHK_Z(db->getMaxSeqNum(max_seq));
+    CHK_EQ(9, max_seq);
+    CHK_Z(check_manifest_entries(filename + "/log0000_manifest",
+                                 {{1, 6}, {7, 9}}));
+    CHK_Z(jungle::DB::close(db));
+    db = nullptr;
+    CHK_Z(jungle::shutdown());
     TEST_SUITE_CLEANUP_PATH();
     return 0;
 }
@@ -2258,9 +3316,77 @@ int main(int argc, char** argv) {
     ts.doTest("empty flush race test",
               empty_flush_race_test);
 
+    // These tests simulate a manifest/log file discrepancy after a crash,
+    // where the log file and its manifest entry were not persisted together.
+    // Recovery must not lose fsynced data or delete a log file with records.
+    //
+    // Manifest (min/synced) vs. physical log state at recovery.
+    // Unless noted, log0 holds 445..450 and is consistent.
+    // 453' is a later copy of seq 453 in the same file, written by an overwrite.
+    //
+    // | Test                        | Manifest                                 | Physical log                                |
+    // |-----------------------------|------------------------------------------|---------------------------------------------|
+    // | inconsistent manifest       | log2 451 or NIL/NIL                      | log2 451..455 (log0, log1: 431..450)        |
+    // | stale synced seq            | log1 451/453                             | log1 451..456                               |
+    // | stale seq before data tail  | log1 451/453, log2 NIL/NIL               | log1 451..456, log2 457..460                |
+    // | stale seq before empty tail | log1 451/453, log2 NIL/NIL               | log1 451..456, log2 empty (removed)         |
+    // | stale seq across rollovers  | log1 451/453, log2 457/NIL, log3 NIL/NIL | log1 451..456, log2 457..462, log3 463..465 |
+    // | overwrite without rollback  | log1 451/453 or NIL/NIL                  | log1 451..453, 453'..456 or 451..456        |
+    // | seq gap at rollover         | log1 451/453, log2 NIL/NIL               | log1 451..456, log2 470..473                |
+    // | incomplete log              | log1 451/NIL or 451/456                  | log1 451..456 + 1 byte                      |
     ts.doTest("inconsistent manifest recovery test",
               inconsistent_manifest_recovery_test,
               TestRange<bool>( {false, true} ));
+
+    ts.doTest("manifest crash with stale synced seq test",
+              manifest_crash_stale_synced_test);
+
+    ts.doTest("manifest crash with stale seq before data tail test",
+              manifest_crash_stale_before_data_tail_test);
+
+    ts.doTest("manifest crash with stale seq before empty tail test",
+              manifest_crash_stale_before_empty_tail_test,
+              TestRange<bool>( {false, true} ));
+
+    ts.doTest("manifest crash with stale seq across rollovers test",
+              manifest_crash_stale_across_rollovers_test);
+
+    ts.doTest("manifest crash with overwrite test",
+              manifest_crash_overwrite_test,
+              TestRange<bool>( {false, true} ));
+
+    ts.doTest("manifest crash with seq gap test",
+              manifest_crash_seq_gap_test);
+
+    ts.doTest("manifest crash with incomplete log test",
+              manifest_crash_incomplete_tail_test,
+              TestRange<bool>( {false, true} ));
+
+    ts.doTest("manifest crash during recovery truncation test",
+              manifest_crash_during_recovery_truncation_test);
+
+    ts.doTest("corrupted log lost synced test",
+              corrupted_log_lost_synced_test,
+              TestRange<bool>( {false, true} ));
+    ts.doTest("corrupted log torn before end test",
+              corrupted_log_torn_before_end_test,
+              TestRange<bool>( {false, true} ));
+    ts.doTest("corrupted log overlap test",
+              corrupted_log_overlap_test,
+              TestRange<bool>( {false, true} ));
+    ts.doTest("corrupted log drop all test",
+              corrupted_log_drop_all_test,
+              TestRange<bool>( {false, true} ));
+    ts.doTest("corrupted log drop last flushed test",
+              corrupted_log_drop_last_flushed_test);
+    ts.doTest("corrupted log drop all flushed test",
+              corrupted_log_drop_all_flushed_test);
+
+    // TODO: expected behavior to be decided together with rollback crash handling.
+#if 0
+    ts.doTest("manifest crash with missing synced prefix test",
+              manifest_crash_missing_synced_prefix_test);
+#endif
 
 #if 0
     ts.doTest("reload empty files test",
