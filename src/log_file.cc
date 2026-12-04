@@ -113,7 +113,11 @@ Status LogFile::closeFHandle() {
 }
 
 void LogFile::touch() {
-    lastAcc.reset();
+    // The reclaimer observes lastAcc only on log-only databases. Table-backed
+    // databases retire files through flush and leave this clock unused.
+    if (logMgr->getDbConfig()->logSectionOnly) {
+        lastAcc.reset();
+    }
 }
 
 bool LogFile::isExpired() {
