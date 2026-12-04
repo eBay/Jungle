@@ -292,6 +292,13 @@ public:
                           LogFileInfo*& info_out,
                           bool force_not_load_memtable = false);
 
+    /**
+     * Pin the file immediately following the caller's retained file number.
+     * The caller keeps previous alive through this lookup and releases the
+     * returned file with done(). A gap or rotation uses the exact lookup.
+     */
+    Status getNextLogFileInfo(LogFileInfo& previous, LogFileInfo*& info_out);
+
     Status getLogFileInfoSnapshot(const uint64_t log_num,
                               LogFileInfo*& info_out);
 

@@ -177,7 +177,9 @@ Status LogMgr::Iterator::initInternal(DB* snap_handle,
         bool retry_init = false;
         for (uint64_t ii = l_num_min; ii <= l_num_max; ++ii) {
             LogFileInfo* l_info = nullptr;
-            s = lMgr->mani->getLogFileInfo(ii, l_info);
+            // The previous entry owns its file until this attempt is retired.
+            s = itrs.empty() ? lMgr->mani->getLogFileInfo(ii, l_info)
+                             : lMgr->mani->getNextLogFileInfo(*itrs.back()->lInfo, l_info);
             if (!s || l_info->isRemoved()) {
                 _log_info(log_mgr->myLog, "log file %lu: %d %s, retry",
                           ii, (int)s,

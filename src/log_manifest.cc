@@ -994,6 +994,25 @@ Status LogManifest::getLogFileInfo(const uint64_t log_num,
     return Status();
 }
 
+Status LogManifest::getNextLogFileInfo(LogFileInfo& previous, LogFileInfo*& info_out)
+{
+    const uint64_t log_num = previous.logFileNum + 1;
+    // The open iterator pins previous. skiplist_next checks the node's
+    // linkage and returns its own reference to the successor.
+    skiplist_node* cursor = skiplist_next(&logFiles, &previous.snode);
+    if (cursor) {
+        LogFileInfo* next = _get_entry(cursor, LogFileInfo, snode);
+        if (next->logFileNum == log_num) {
+            next->grab(isLogReclaimerActive());
+            skiplist_release_node(cursor);
+            info_out = next;
+            return Status();
+        }
+        skiplist_release_node(cursor);
+    }
+    return getLogFileInfo(log_num, info_out);
+}
+
 Status LogManifest::getLogFileInfoSnapshot(const uint64_t log_num,
                                        LogFileInfo*& info_out)
 {
