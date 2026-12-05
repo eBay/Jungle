@@ -37,6 +37,25 @@ Status MemTable::Iterator::init(const MemTable* m_table,
                                 const uint64_t seq_from,
                                 const uint64_t seq_upto)
 {
+    return initInternal(m_table, start_key, end_key, seq_from, seq_upto, false);
+}
+
+Status MemTable::Iterator::initWithBorrowedBounds(const MemTable* m_table,
+                                                  const SizedBuf& start_key,
+                                                  const SizedBuf& end_key,
+                                                  uint64_t seq_from,
+                                                  uint64_t seq_upto)
+{
+    return initInternal(m_table, start_key, end_key, seq_from, seq_upto, true);
+}
+
+Status MemTable::Iterator::initInternal(const MemTable* m_table,
+                                        const SizedBuf& start_key,
+                                        const SizedBuf& end_key,
+                                        uint64_t seq_from,
+                                        uint64_t seq_upto,
+                                        bool borrow_bounds)
+{
     mTable = m_table;
     type = BY_KEY;
 
@@ -51,8 +70,13 @@ Status MemTable::Iterator::init(const MemTable* m_table,
         return Status::OUT_OF_RANGE;
     }
 
-    startKey.alloc(start_key);
-    endKey.alloc(end_key);
+    if (borrow_bounds) {
+        startKey.referTo(start_key);
+        endKey.referTo(end_key);
+    } else {
+        startKey.alloc(start_key);
+        endKey.alloc(end_key);
+    }
     seqFrom = seq_from;
     seqUpto = seq_upto;
 
@@ -454,11 +478,11 @@ Status MemTable::Iterator::gotoEnd() {
 
 Status MemTable::Iterator::close() {
     if (cursor) skiplist_release_node(cursor);
-    // Nothing to free, just clear them.
     mTable = nullptr;
     cursor = nullptr;
-    startKey.free();
-    endKey.free();
+    // Owned SizedBufs clear on free. A borrowed range only needs its view cleared.
+    if (!startKey.free()) startKey.clear();
+    if (!endKey.free()) endKey.clear();
     return Status();
 }
 

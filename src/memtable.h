@@ -130,11 +130,18 @@ public:
             SMALLER = 1,
         };
 
+        /** Start a key iterator with its own copy of both supplied bounds. */
         Status init(const MemTable* m_table,
                     const SizedBuf& start_key,
                     const SizedBuf& end_key,
                     const uint64_t seq_from,
                     const uint64_t seq_upto);
+        /** Start a key iterator whose caller keeps both bounds intact until close. */
+        Status initWithBorrowedBounds(const MemTable* m_table,
+                                      const SizedBuf& start_key,
+                                      const SizedBuf& end_key,
+                                      uint64_t seq_from,
+                                      uint64_t seq_upto);
         Status initSN(const MemTable* m_table,
                       const uint64_t min_seq,
                       const uint64_t max_seq,
@@ -146,6 +153,7 @@ public:
         Status seekSN(const uint64_t seqnum, SeekOption opt = GREATER);
         Status gotoBegin();
         Status gotoEnd();
+        /** Release the referenced skiplist node and retire owned or borrowed range bounds. */
         Status close();
 
     private:
@@ -153,6 +161,14 @@ public:
             BY_KEY = 0,
             BY_SEQ = 1
         } type;
+
+        /** Select the first visible key in the range, retaining owned or borrowed bounds for later seeks. */
+        Status initInternal(const MemTable* m_table,
+                            const SizedBuf& start_key,
+                            const SizedBuf& end_key,
+                            uint64_t seq_from,
+                            uint64_t seq_upto,
+                            bool borrow_bounds);
 
         skiplist_node* findFirstValidNode(skiplist_node* seek_node,
                                           bool fwd_search);

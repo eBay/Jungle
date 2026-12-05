@@ -732,6 +732,53 @@ int get_by_prefix_binary_boundaries_test(bool custom) {
     return 0;
 }
 
+/** Verify reopened child cursors continue to use the parent's bounds after caller storage is overwritten. */
+int log_iter_keeps_parent_bounds_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.logSectionOnly = true;
+    config.maxEntriesInLogFile = 2;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    for (int i = 0; i < 6; ++i) {
+        const std::string key = "key" + std::to_string(i);
+        CHK_Z(db->set(jungle::KV(key, std::string("value"))));
+        CHK_Z(db->sync(false));
+    }
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, filename, config));
+
+    jungle::Iterator iterator;
+    std::string lower = "key2";
+    std::string upper = "key3";
+    CHK_Z(iterator.init(db, jungle::SizedBuf(lower), jungle::SizedBuf(upper)));
+    lower.back() = '8';
+    upper.back() = '0';
+
+    /** Check the visible key while the iterator still has its cursor open. */
+    const auto check = [&](const char* expected) -> int {
+        jungle::Record record;
+        jungle::Record::Holder holder(record);
+        CHK_Z(iterator.get(record));
+        CHK_EQ(jungle::SizedBuf(expected), record.kv.key);
+        return 0;
+    };
+    CHK_Z(check("key2"));
+    CHK_Z(iterator.next());
+    CHK_Z(check("key3"));
+    CHK_NOT(iterator.next());
+    CHK_Z(iterator.seek(jungle::SizedBuf("key2")));
+    CHK_Z(check("key2"));
+    CHK_NOT(iterator.prev());
+    CHK_Z(iterator.close());
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
@@ -754,5 +801,6 @@ int main(int argc, char** argv) {
               get_by_prefix_binary_boundaries_test, TestRange<bool>({false, true}));
     ts.doTest("get nearest on reopened overlapping tables",
               get_nearest_on_reopened_overlapping_tables_test);
+    ts.doTest("reopened child cursors retain their parent's bounds", log_iter_keeps_parent_bounds_test);
     return 0;
 }
