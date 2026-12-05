@@ -693,8 +693,10 @@ skiplist_node* skiplist_find_greater_or_equal(skiplist_raw *slist,
     return _sl_find(slist, query, GTEQ);
 }
 
-skiplist_node* skiplist_find_greater_or_equal_append_only(skiplist_raw* slist,
-                                                          skiplist_node* query)
+/** Search a pinned append-only list for an exact key or a lower bound, grabbing only the result. */
+static inline skiplist_node* _sl_find_append_only(skiplist_raw* slist,
+                                                  skiplist_node* query,
+                                                  _sl_find_mode mode)
 {
     // All head levels exist after configuration. Starting here avoids reading the mutable layer count.
     int layer = slist->max_layer - 1;
@@ -703,13 +705,13 @@ skiplist_node* skiplist_find_greater_or_equal_append_only(skiplist_raw* slist,
         skiplist_node* next = ATM_LOAD_PUBLISHED_LINK(current->next[layer]);
         if (!_sl_valid_node(next)) {
             // Match the general search's treatment of an insertion still publishing its levels.
-            return skiplist_find_greater_or_equal(slist, query);
+            return _sl_find(slist, query, mode);
         }
         const int cmp = _sl_cmp(slist, query, next);
         if (cmp > 0) {
             current = next;
         } else if (cmp == 0 || layer == 0) {
-            if (next == &slist->tail) return NULL;
+            if (next == &slist->tail || (mode == EQ && cmp != 0)) return NULL;
             // The caller releases the result using the ordinary cursor API.
             ATM_FETCH_ADD(next->ref_count, 1);
             return next;
@@ -717,6 +719,17 @@ skiplist_node* skiplist_find_greater_or_equal_append_only(skiplist_raw* slist,
             --layer;
         }
     }
+}
+
+skiplist_node* skiplist_find_append_only(skiplist_raw* slist, skiplist_node* query)
+{
+    return _sl_find_append_only(slist, query, EQ);
+}
+
+skiplist_node* skiplist_find_greater_or_equal_append_only(skiplist_raw* slist,
+                                                          skiplist_node* query)
+{
+    return _sl_find_append_only(slist, query, GTEQ);
 }
 
 int skiplist_erase_node_passive(skiplist_raw *slist,

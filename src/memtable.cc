@@ -639,7 +639,8 @@ Status MemTable::getRecordByKeyInternal(const uint64_t chk,
     switch (s_opt) {
     default:
     case SearchOptions::EQUAL:
-        cursor = skiplist_find(idxByKey, &query.snode);
+        // This pinned memtable keeps its key nodes alive even when a record version is discarded.
+        cursor = skiplist_find_append_only(idxByKey, &query.snode);
         break;
 
     case SearchOptions::GREATER:
