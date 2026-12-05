@@ -60,7 +60,9 @@ Status MemTable::Iterator::initInternal(const MemTable* m_table,
     type = BY_KEY;
 
     RecNode query(&start_key);
-    cursor = skiplist_find_greater_or_equal(mTable->idxByKey, &query.snode);
+    // The borrowed bounds path runs under a file pin. Discard retires versions but preserves their key nodes.
+    cursor = borrow_bounds ? skiplist_find_greater_or_equal_append_only(mTable->idxByKey, &query.snode)
+                           : skiplist_find_greater_or_equal(mTable->idxByKey, &query.snode);
     if (!cursor) return Status::ITERATOR_INIT_FAIL;
 
     RecNode* rn = _get_entry(cursor, RecNode, snode);

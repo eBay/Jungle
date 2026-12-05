@@ -59,6 +59,8 @@ limitations under the License.
     #define ATM_LOAD(var, val)          (val) = (var).load(MOR)
     #define ATM_STORE(var, val)         (var).store((val), MOR)
     #define ATM_CAS(var, exp, val)      (var).compare_exchange_weak((exp), (val))
+    #define ATM_PUBLISH_LINK(var, exp, val) (var).compare_exchange_strong((exp), (val))
+    #define ATM_LOAD_PUBLISHED_LINK(var)    (var).load(std::memory_order_acquire)
     #define ATM_FETCH_ADD(var, val)     (var).fetch_add(val, MOR)
     #define ATM_FETCH_SUB(var, val)     (var).fetch_sub(val, MOR)
     #define ALLOC_(type, var, count)    (var) = new type[count]
@@ -88,6 +90,9 @@ limitations under the License.
                 reinterpret_cast<decltype(&(var))>(&(exp)), \
                 reinterpret_cast<decltype(&(var))>(&(val)), \
                 1, MOR, MOR)
+    #define ATM_PUBLISH_LINK(var, exp, val) \
+            __atomic_compare_exchange_n(&(var), &(exp), (val), false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)
+    #define ATM_LOAD_PUBLISHED_LINK(var)    __atomic_load_n(&(var), __ATOMIC_ACQUIRE)
     #define ATM_FETCH_ADD(var, val)     __atomic_fetch_add(&(var), (val), MOR)
     #define ATM_FETCH_SUB(var, val)     __atomic_fetch_sub(&(var), (val), MOR)
     #define ALLOC_(type, var, count)    \
@@ -535,7 +540,8 @@ insert_retry:
                 // `accessing_next` works as a spin-lock.
                 _sl_write_lock_an(prevs[layer]);
                 skiplist_node* exp = nexts[layer];
-                if ( !ATM_CAS(prevs[layer]->next[layer], exp, node) ) {
+                // Append-only readers acquire the published successor before accessing its key or links.
+                if ( !ATM_PUBLISH_LINK(prevs[layer]->next[layer], exp, node) ) {
                     __SLD_P("%02x ASSERT ins %p[%d] -> %p (expected %p)\n",
                             (int)tid_hash, prevs[layer], cur_layer,
                             ATM_GET(prevs[layer]->next[layer]), nexts[layer] );
@@ -685,6 +691,32 @@ skiplist_node* skiplist_find_greater_or_equal(skiplist_raw *slist,
                                               skiplist_node *query)
 {
     return _sl_find(slist, query, GTEQ);
+}
+
+skiplist_node* skiplist_find_greater_or_equal_append_only(skiplist_raw* slist,
+                                                          skiplist_node* query)
+{
+    // All head levels exist after configuration. Starting here avoids reading the mutable layer count.
+    int layer = slist->max_layer - 1;
+    skiplist_node* current = &slist->head;
+    for (;;) {
+        skiplist_node* next = ATM_LOAD_PUBLISHED_LINK(current->next[layer]);
+        if (!_sl_valid_node(next)) {
+            // Match the general search's treatment of an insertion still publishing its levels.
+            return skiplist_find_greater_or_equal(slist, query);
+        }
+        const int cmp = _sl_cmp(slist, query, next);
+        if (cmp > 0) {
+            current = next;
+        } else if (cmp == 0 || layer == 0) {
+            if (next == &slist->tail) return NULL;
+            // The caller releases the result using the ordinary cursor API.
+            ATM_FETCH_ADD(next->ref_count, 1);
+            return next;
+        } else {
+            --layer;
+        }
+    }
 }
 
 int skiplist_erase_node_passive(skiplist_raw *slist,
