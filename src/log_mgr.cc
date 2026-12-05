@@ -26,6 +26,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <list>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -1163,7 +1164,19 @@ Status LogMgr::getPrefix(const uint64_t chk,
 {
     Status s;
     Iterator itr;
-    SizedBuf dummy;
+    std::string upper;
+    if (!prefix.empty() && !getDbConfig()->cmpFunc) {
+        // Every bytewise match sorts before the next prefix. The inclusive
+        // iterator may still expose that boundary, which prefix_match rejects.
+        upper.assign(reinterpret_cast<const char*>(prefix.data), prefix.size);
+        while (!upper.empty() && static_cast<uint8_t>(upper.back()) == UINT8_MAX) {
+            upper.pop_back();
+        }
+        if (!upper.empty()) {
+            upper.back() = static_cast<char>(static_cast<uint8_t>(upper.back()) + 1);
+        }
+    }
+    const SizedBuf end_key(upper.size(), upper.data());
 
     auto prefix_match = [prefix](const SizedBuf& key) -> bool {
         if (key.size < prefix.size) return false;
@@ -1172,7 +1185,7 @@ Status LogMgr::getPrefix(const uint64_t chk,
     };
 
     // Create an iterator, starting from prefix.
-    s = itr.init(nullptr, this, prefix, dummy);
+    s = itr.init(nullptr, this, prefix, end_key);
     do {
         Record rec;
         s = itr.get(rec);
