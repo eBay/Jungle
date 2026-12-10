@@ -774,6 +774,34 @@ skiplist_node* skiplist_end_append_only(skiplist_raw* slist)
     return _sl_find_append_only(slist, &slist->tail, SM);
 }
 
+// Same as `_sl_next` on the bottom layer, but neither locks `cur_node` nor
+// grabs the nodes being skipped, only the returned node is grabbed. It is
+// safe only when no node is erased from `slist`.
+static inline skiplist_node* _sl_next_append_only(skiplist_raw* slist,
+                                                  skiplist_node* cur_node)
+{
+    skiplist_node* next_node = ATM_LOAD_PUBLISHED_LINK(cur_node->next[0]);
+    while (!_sl_valid_node(next_node)) {
+        // Insertion of `next_node` is in progress, skip it.
+        // Its links are set before it is published.
+        next_node = ATM_LOAD_PUBLISHED_LINK(next_node->next[0]);
+    }
+    if (next_node == &slist->tail) return NULL;
+    ATM_FETCH_ADD(next_node->ref_count, 1);
+    return next_node;
+}
+
+skiplist_node* skiplist_next_append_only(skiplist_raw* slist,
+                                         skiplist_node* node)
+{
+    return _sl_next_append_only(slist, node);
+}
+
+skiplist_node* skiplist_begin_append_only(skiplist_raw* slist)
+{
+    return _sl_next_append_only(slist, &slist->head);
+}
+
 int skiplist_erase_node_passive(skiplist_raw *slist,
                                 skiplist_node *node)
 {

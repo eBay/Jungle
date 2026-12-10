@@ -662,7 +662,7 @@ Status MemTable::getRecordByKeyInternal(const uint64_t chk,
         while (SizedBuf::cmp(key, node->key) == 0) {
             skiplist_node* prev_cursor = cursor;
             if (s_opt == SearchOptions::GREATER) {
-                cursor = skiplist_next(idxByKey, prev_cursor);
+                cursor = skiplist_next_append_only(idxByKey, prev_cursor);
             } else {
                 cursor = skiplist_prev_append_only(idxByKey, prev_cursor);
             }
@@ -765,7 +765,7 @@ Status MemTable::getRecordsByPrefix(const uint64_t chk,
             }
         }
 
-        cursor = skiplist_next(idxByKey, &node->snode);
+        cursor = skiplist_next_append_only(idxByKey, &node->snode);
         skiplist_release_node(&node->snode);
 
         if (!cursor) break;
