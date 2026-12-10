@@ -137,6 +137,9 @@ public:
 
     uint64_t getMemTableSize() const;
 
+    /// Check whether an open log has records, including records with empty keys and values.
+    bool hasLogRecords() const;
+
     Status sync();
 
     bool isSynced();

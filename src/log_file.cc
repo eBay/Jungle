@@ -132,6 +132,7 @@ uint64_t LogFile::getLastAcc() {
     return lastAcc.getUs();
 }
 
+/// Create a new log header, replacing a previous unregistered file only after unlink succeeds.
 Status LogFile::create(const std::string& _filename,
                        FileOps* _f_ops,
                        const uint64_t log_file_num,
@@ -142,17 +143,17 @@ Status LogFile::create(const std::string& _filename,
     filename = _filename;
     fOps = _f_ops;
     logFileNum = log_file_num;
+    Status s;
 
     if (fOps->exist(filename)) {
         // Previous file exists, which means that there is a legacy log file.
         // We should overwrite it.
         _log_warn(myLog, "file %s already exists, remove it", filename.c_str());
-        fOps->remove(filename);
+        EP( fOps->remove(filename) );
     }
 
     // New created file is valid
     integrity = IntegrityTypes::VALID;
-    Status s;
 
     // Create a memtable
     mTable = new MemTable(this);
@@ -653,6 +654,11 @@ Status LogFile::purgeMemTable() {
 
 uint64_t LogFile::getMemTableSize() const {
     return mTable ? mTable->size() : 0;
+}
+
+/// An empty recovered WAL retains its reserved start sequence and can accept the next batch.
+bool LogFile::hasLogRecords() const {
+    return mTable && mTable->getNumLogs();
 }
 
 Status LogFile::sync() {

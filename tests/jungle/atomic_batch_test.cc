@@ -16,9 +16,17 @@ limitations under the License.
 
 #include "jungle_test_common.h"
 
+#include <filesystem>
 #include <vector>
 
 #include <stdio.h>
+
+#ifdef __linux__
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static size_t NUM_DBS = 3;
 static size_t NUM_VERIFIER = 4;
@@ -164,11 +172,126 @@ int global_batch_with_readers_test() {
     return 0;
 }
 
+#ifdef __linux__
+/// Force a short write to a new WAL header, then verify the complete retry after reopen.
+int retry_wal_rollover_in_child(const std::string& path, bool batch) {
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    CHK_Z(jungle::init(global));
+    jungle::DBConfig config;
+    config.logSectionOnly = true;
+    config.maxEntriesInLogFile = 1;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_Z(db->set(jungle::KV("original", "old")));
+    CHK_Z(db->sync(true));
+
+    std::list<jungle::Record> records(2);
+    records.front().kv = jungle::KV(jungle::SizedBuf("first"), jungle::SizedBuf("one"));
+    records.back().kv = jungle::KV(jungle::SizedBuf("second"), jungle::SizedBuf("two"));
+    /// Apply the same record through each supported single-database write entry point.
+    const auto write = [&] { return batch ? db->setRecordBatch(records) : db->set(records.front().kv); };
+
+    struct rlimit prior_limit;
+    CHK_Z(getrlimit(RLIMIT_FSIZE, &prior_limit));
+    struct rlimit short_limit = prior_limit;
+    short_limit.rlim_cur = 6;
+    CHK_OK(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
+    CHK_Z(setrlimit(RLIMIT_FSIZE, &short_limit));
+    const jungle::Status failed_write = write();
+    CHK_Z(setrlimit(RLIMIT_FSIZE, &prior_limit));
+    CHK_FALSE(failed_write.ok());
+
+    jungle::SizedBuf value;
+    jungle::SizedBuf::Holder free_value(value);
+    CHK_FALSE(db->get("first", value).ok());
+    CHK_FALSE(db->get("second", value).ok());
+    CHK_Z(write());
+    CHK_Z(db->sync(true));
+    const std::string clone = path + "_reopen";
+    TestSuite::copyfile(path, clone);
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, clone, config));
+    CHK_Z(db->get("original", value));
+    CHK_EQ(std::string("old"), value.toString());
+    value.free();
+    CHK_Z(db->get("first", value));
+    CHK_EQ(std::string("one"), value.toString());
+    value.free();
+    if (batch) {
+        CHK_Z(db->get("second", value));
+        CHK_EQ(std::string("two"), value.toString());
+    }
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    return 0;
+}
+
+/// Keep the file-size limit and the test writer in a separate process.
+int retry_wal_rollover_test(bool batch) {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    const pid_t child = fork();
+    CHK_OK(child >= 0);
+    if (child == 0) {
+        _exit(retry_wal_rollover_in_child(path, batch) == 0 ? 0 : 1);
+    }
+    int child_status = 0;
+    CHK_EQ(child, waitpid(child, &child_status, 0));
+    CHK_Z(child_status);
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+#endif
+
+/// Reuse an empty recovered WAL when a record batch already fits in its reserved sequence range.
+int batch_reuses_recovered_empty_wal_test() {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    CHK_Z(jungle::init(global));
+    jungle::DBConfig config;
+    config.maxEntriesInLogFile = 1;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_Z(db->set(jungle::KV("original", "first")));
+    CHK_Z(db->sync(true));
+    CHK_Z(db->set(jungle::KV("private", "unsynced")));
+
+    const std::string clone = path + "_reopen";
+    TestSuite::copyfile(path, clone);
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, clone, config));
+    CHK_OK(std::filesystem::exists(std::filesystem::path(clone) / "log0000_00000001"));
+    std::list<jungle::Record> records(2);
+    records.front().kv = jungle::KV(jungle::SizedBuf("a"), jungle::SizedBuf("second"));
+    records.back().kv = jungle::KV(jungle::SizedBuf("b"), jungle::SizedBuf("third"));
+    CHK_Z(db->setRecordBatch(records));
+    CHK_Z(db->sync(true));
+    CHK_FALSE(std::filesystem::exists(std::filesystem::path(clone) / "log0000_00000002"));
+    jungle::Record point;
+    jungle::Record::Holder free_point(point);
+    CHK_Z(db->getRecord(2, point));
+    CHK_EQ(std::string("second"), point.kv.value.toString());
+    point.free();
+    CHK_Z(db->getRecord(3, point));
+    CHK_EQ(std::string("third"), point.kv.value.toString());
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
     //ts.options.printTestMessage = true;
+#ifdef __linux__
+    ts.doTest("retry WAL rollover", retry_wal_rollover_test, TestRange<bool>({false, true}));
+#endif
     ts.doTest("global batch with multiple readers test", global_batch_with_readers_test);
+    ts.doTest("batch reuses recovered empty WAL", batch_reuses_recovered_empty_wal_test);
 
     return 0;
 }
