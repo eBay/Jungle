@@ -892,11 +892,7 @@ Status LogFile::Iterator::init(LogFile* l_file,
 {
     lFile = l_file;
     lFile->touch();
-    if (lFile->logMgr->getDbConfig()->cmpFunc) {
-        // Retain independent bound storage on the configured comparator path.
-        return mItr.init(lFile->mTable, start_key, end_key, seq_from, seq_upto);
-    }
-    return mItr.initWithBorrowedBounds(lFile->mTable, start_key, end_key, seq_from, seq_upto);
+    return mItr.init(lFile->mTable, start_key, end_key, seq_from, seq_upto);
 }
 
 Status LogFile::Iterator::initSN(LogFile* l_file,

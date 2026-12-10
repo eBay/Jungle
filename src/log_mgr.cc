@@ -1166,8 +1166,11 @@ Status LogMgr::getPrefix(const uint64_t chk,
     Iterator itr;
     std::string upper;
     if (!prefix.empty() && !getDbConfig()->cmpFunc) {
-        // Every bytewise match sorts before the next prefix. The inclusive
-        // iterator may still expose that boundary, which prefix_match rejects.
+        // Upper bound: drop trailing 0xff bytes and increase the last byte.
+        // Keys with `prefix` are always smaller than it. If `prefix` consists
+        // of 0xff only, there is no such bound so that leave it empty.
+        // Since `end_key` is inclusive, the bound itself can be returned,
+        // but `prefix_match` will filter it out.
         upper.assign(reinterpret_cast<const char*>(prefix.data), prefix.size);
         while (!upper.empty() && static_cast<uint8_t>(upper.back()) == UINT8_MAX) {
             upper.pop_back();

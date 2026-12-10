@@ -37,32 +37,12 @@ Status MemTable::Iterator::init(const MemTable* m_table,
                                 const uint64_t seq_from,
                                 const uint64_t seq_upto)
 {
-    return initInternal(m_table, start_key, end_key, seq_from, seq_upto, false);
-}
-
-Status MemTable::Iterator::initWithBorrowedBounds(const MemTable* m_table,
-                                                  const SizedBuf& start_key,
-                                                  const SizedBuf& end_key,
-                                                  uint64_t seq_from,
-                                                  uint64_t seq_upto)
-{
-    return initInternal(m_table, start_key, end_key, seq_from, seq_upto, true);
-}
-
-Status MemTable::Iterator::initInternal(const MemTable* m_table,
-                                        const SizedBuf& start_key,
-                                        const SizedBuf& end_key,
-                                        uint64_t seq_from,
-                                        uint64_t seq_upto,
-                                        bool borrow_bounds)
-{
     mTable = m_table;
     type = BY_KEY;
 
     RecNode query(&start_key);
-    // The borrowed bounds path runs under a file pin. Discard retires versions but preserves their key nodes.
-    cursor = borrow_bounds ? skiplist_find_greater_or_equal_append_only(mTable->idxByKey, &query.snode)
-                           : skiplist_find_greater_or_equal(mTable->idxByKey, &query.snode);
+    cursor = skiplist_find_greater_or_equal_append_only(mTable->idxByKey,
+                                                        &query.snode);
     if (!cursor) return Status::ITERATOR_INIT_FAIL;
 
     RecNode* rn = _get_entry(cursor, RecNode, snode);
@@ -72,13 +52,8 @@ Status MemTable::Iterator::initInternal(const MemTable* m_table,
         return Status::OUT_OF_RANGE;
     }
 
-    if (borrow_bounds) {
-        startKey.referTo(start_key);
-        endKey.referTo(end_key);
-    } else {
-        startKey.alloc(start_key);
-        endKey.alloc(end_key);
-    }
+    startKey.referTo(start_key);
+    endKey.referTo(end_key);
     seqFrom = seq_from;
     seqUpto = seq_upto;
 
@@ -180,7 +155,8 @@ Status MemTable::Iterator::prev(bool allow_tombstone) {
     if (!cursor) return Status::KEY_NOT_FOUND;
     if (type == BY_KEY) {
         skiplist_node* node_to_release = cursor;
-        skiplist_node* prev_node = skiplist_prev(mTable->idxByKey, cursor);
+        skiplist_node* prev_node =
+            skiplist_prev_append_only(mTable->idxByKey, cursor);
 
         for (;;) {
             if (!prev_node) return Status::OUT_OF_RANGE;
@@ -193,7 +169,7 @@ Status MemTable::Iterator::prev(bool allow_tombstone) {
             }
 
             if ( !rn->validKeyExist(seqFrom, seqUpto, allow_tombstone) ) {
-                prev_node = skiplist_prev(mTable->idxByKey, prev_node);
+                prev_node = skiplist_prev_append_only(mTable->idxByKey, prev_node);
                 skiplist_release_node(&rn->snode);
                 continue;
             }
@@ -289,16 +265,16 @@ Status MemTable::Iterator::seek
 
     if (opt == GREATER) {
         fwd_search = true; // Foward search.
-        seek_node = skiplist_find_greater_or_equal
+        seek_node = skiplist_find_greater_or_equal_append_only
                     ( mTable->idxByKey, &query.snode );
         if (!seek_node) {
             if (endKey.empty()) {
                 // End key is not given.
-                seek_node = skiplist_end(mTable->idxByKey);
+                seek_node = skiplist_end_append_only(mTable->idxByKey);
             } else {
                 // End key is given.
                 RecNode end_query(&endKey);
-                seek_node = skiplist_find_smaller_or_equal
+                seek_node = skiplist_find_smaller_or_equal_append_only
                             ( mTable->idxByKey, &end_query.snode );
             }
             // If not found, backward search from the end.
@@ -307,7 +283,7 @@ Status MemTable::Iterator::seek
 
     } else if (opt == SMALLER) {
         fwd_search = false;
-        seek_node = skiplist_find_smaller_or_equal
+        seek_node = skiplist_find_smaller_or_equal_append_only
                     ( mTable->idxByKey, &query.snode );
         if (!seek_node) {
             if (startKey.empty()) {
@@ -316,7 +292,7 @@ Status MemTable::Iterator::seek
             } else {
                 // End key is given.
                 RecNode start_query(&startKey);
-                seek_node = skiplist_find_greater_or_equal
+                seek_node = skiplist_find_greater_or_equal_append_only
                             ( mTable->idxByKey, &start_query.snode );
             }
             // If not found, forward search from the beginning.
@@ -372,7 +348,7 @@ skiplist_node* MemTable::Iterator::findFirstValidNode(skiplist_node* seek_node,
             if ( !rn->validKeyExist(seqFrom, seqUpto, true) ) {
                 // No record belongs to the current snapshot (iterator),
                 // move further.
-                seek_node = skiplist_prev(mTable->idxByKey, seek_node);
+                seek_node = skiplist_prev_append_only(mTable->idxByKey, seek_node);
                 skiplist_release_node(&rn->snode);
                 continue;
             }
@@ -437,7 +413,7 @@ Status MemTable::Iterator::gotoBegin() {
             min_node = skiplist_begin(mTable->idxByKey);
         } else {
             RecNode query(&startKey);
-            min_node = skiplist_find_greater_or_equal
+            min_node = skiplist_find_greater_or_equal_append_only
                 ( mTable->idxByKey, &query.snode );
         }
 
@@ -459,10 +435,10 @@ Status MemTable::Iterator::gotoEnd() {
         skiplist_node* node_to_release = cursor;
         skiplist_node* max_node = nullptr;
         if (endKey.empty()) {
-            max_node = skiplist_end(mTable->idxByKey);
+            max_node = skiplist_end_append_only(mTable->idxByKey);
         } else {
             RecNode query(&endKey);
-            max_node = skiplist_find_smaller_or_equal
+            max_node = skiplist_find_smaller_or_equal_append_only
                 ( mTable->idxByKey, &query.snode );
         }
 
@@ -482,9 +458,9 @@ Status MemTable::Iterator::close() {
     if (cursor) skiplist_release_node(cursor);
     mTable = nullptr;
     cursor = nullptr;
-    // Owned SizedBufs clear on free. A borrowed range only needs its view cleared.
-    if (!startKey.free()) startKey.clear();
-    if (!endKey.free()) endKey.clear();
+    // Nothing to free, just clear them.
+    startKey.clear();
+    endKey.clear();
     return Status();
 }
 

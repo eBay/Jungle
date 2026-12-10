@@ -301,10 +301,11 @@ public:
             BY_KEY = 0,
             BY_SEQ = 1
         };
-        /** One pinned child cursor and its stable merge-tree node. */
         struct ItrItem {
-            /** Attach the existing file pin for the lifetime of this child cursor. */
             explicit ItrItem(LogFileInfo* info) : flags(0x0), lInfo(info) {}
+            // `lItr` holds a skiplist node reference, should not be copied.
+            ItrItem(const ItrItem&) = delete;
+            ItrItem& operator=(const ItrItem&) = delete;
             enum Flag {
                 none = 0x0,
                 no_more_prev = 0x1,
@@ -340,15 +341,11 @@ public:
                 if (cmp == 0) return cmpSeq(b, a, aux);
                 return cmp;
             }
-            /** Node linking this cursor's current record into the parent's merge tree. */
             avl_node an;
-            /** Position status after advancing or retreating. */
             uint8_t flags;
-            /** File backing this iterator. The parent owns or borrows its pin. */
             LogFileInfo* lInfo;
-            /** Kept in the same allocation as the item and closed before releasing the file pin. */
+            // Should be closed before releasing `lInfo`.
             LogFile::Iterator lItr;
-            /** Current record viewed through the pinned child cursor. */
             Record lastRec;
         };
 
@@ -365,7 +362,6 @@ public:
                             bool goto_end = false);
         Status moveToLastValid();
 
-        /** Add a pinned file's cursor to the stable merge tree, retaining its slot even when the range is empty. */
         void addLogFileItr(LogFileInfo* l_info, bool is_log_store_snapshot);
         inline int cmpSizedBuf(const SizedBuf& l, const SizedBuf& r);
         inline bool checkValidBySeq(ItrItem* item,

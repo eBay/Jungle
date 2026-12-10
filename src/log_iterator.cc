@@ -20,23 +20,6 @@ limitations under the License.
 
 namespace jungle {
 
-namespace {
-
-/** Preserve the step's key while its log-file pin keeps even discarded records alive. */
-SizedBuf preserveTraversalKey(const SizedBuf& key, const DBConfig& config) {
-    SizedBuf preserved;
-    if (config.cmpFunc) {
-        // Keep the existing independent buffer for configurable comparator calls.
-        preserved.alloc(key);
-    } else {
-        // Advancing a child replaces lastRec's view. The key bytes stay in its pinned memtable.
-        preserved.referTo(key);
-    }
-    return preserved;
-}
-
-} // namespace
-
 LogMgr::Iterator::Iterator()
     : lMgr(nullptr)
     , snapLogList(nullptr)
@@ -225,8 +208,7 @@ Status LogMgr::Iterator::initInternal(DB* snap_handle,
     }
 
     windowCursor = avl_first(&curWindow);
-    // Even an empty child retains the parent bounds until the common close path.
-    if (!windowCursor) return Status::OUT_OF_RANGE;
+    if (!windowCursor) throw Status(Status::OUT_OF_RANGE);
 
 #if 0
     // Now this feature is done by higher level iterator (i.e., Jungle iterator).
@@ -243,6 +225,8 @@ Status LogMgr::Iterator::initInternal(DB* snap_handle,
     return Status();
 
    } catch (Status s) {
+    // Do not free `startKey` and `endKey` here, as child iterators
+    // refer to them. They will be freed by `close()`.
     return s;
    }
 }
@@ -261,9 +245,10 @@ Status LogMgr::Iterator::prev() {
 
     ItrItem* cur_item = _get_entry(windowCursor, ItrItem, an);
     uint64_t cur_seq = cur_item->lastRec.seqNum;
-    SizedBuf cur_key = type == BY_KEY
-                       ? preserveTraversalKey(cur_item->lastRec.kv.key, *lMgr->getDbConfig())
-                       : SizedBuf();
+    // Key bytes are in the memtable of the pinned log file,
+    // so they remain valid even after `lItr` moves.
+    SizedBuf cur_key;
+    cur_key.referTo(cur_item->lastRec.kv.key);
 
     // Do prev() for all iterators GTEQ windowCursor.
     // Note: opposite direction.
@@ -324,8 +309,6 @@ Status LogMgr::Iterator::prev() {
 
     if (last_valid_item) windowCursor = &last_valid_item->an;
 
-    cur_key.free();
-
     if (!windowCursor) {
         // Reached the end.
         windowCursor = avl_first(&curWindow);
@@ -339,9 +322,10 @@ Status LogMgr::Iterator::next() {
 
     ItrItem* cur_item = _get_entry(windowCursor, ItrItem, an);
     uint64_t cur_seq = cur_item->lastRec.seqNum;
-    SizedBuf cur_key = type == BY_KEY
-                       ? preserveTraversalKey(cur_item->lastRec.kv.key, *lMgr->getDbConfig())
-                       : SizedBuf();
+    // Key bytes are in the memtable of the pinned log file,
+    // so they remain valid even after `lItr` moves.
+    SizedBuf cur_key;
+    cur_key.referTo(cur_item->lastRec.kv.key);
 
     // Do next() for all iterators SMEQ windowCursor.
     avl_node* cursor = avl_first(&curWindow);
@@ -394,8 +378,6 @@ Status LogMgr::Iterator::next() {
             break;
         }
     }
-
-    cur_key.free();
 
     if (!windowCursor) {
         // Reached the end.

@@ -116,17 +116,18 @@ skiplist_node* skiplist_find_smaller_or_equal(skiplist_raw* slist,
 skiplist_node* skiplist_find_greater_or_equal(skiplist_raw* slist,
                                               skiplist_node* query);
 
-/** Grab an exact key in a pinned append-only list, or return NULL when absent.
- * The caller keeps the list and its published nodes alive for the search. Insertion may run concurrently.
- */
-skiplist_node* skiplist_find_append_only(skiplist_raw* slist, skiplist_node* query);
-
-/** Find the first key at or above query and grab its node, or return NULL.
- * The caller pins the list and all its nodes for the search. Inserts may run
- * concurrently. Individual nodes may not be removed and configuration is fixed.
- */
+// Same as the APIs above, but they neither lock nor grab the nodes on the
+// search path, only the returned node is grabbed. Caller should guarantee
+// that no node is erased from `slist`. Concurrent insertion is allowed.
+skiplist_node* skiplist_find_append_only(skiplist_raw* slist,
+                                         skiplist_node* query);
+skiplist_node* skiplist_find_smaller_or_equal_append_only(skiplist_raw* slist,
+                                                          skiplist_node* query);
 skiplist_node* skiplist_find_greater_or_equal_append_only(skiplist_raw* slist,
                                                           skiplist_node* query);
+skiplist_node* skiplist_prev_append_only(skiplist_raw* slist,
+                                         skiplist_node* node);
+skiplist_node* skiplist_end_append_only(skiplist_raw* slist);
 
 int skiplist_erase_node_passive(skiplist_raw* slist,
                                 skiplist_node* node);

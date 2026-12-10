@@ -91,7 +91,8 @@ limitations under the License.
                 reinterpret_cast<decltype(&(var))>(&(val)), \
                 1, MOR, MOR)
     #define ATM_PUBLISH_LINK(var, exp, val) \
-            __atomic_compare_exchange_n(&(var), &(exp), (val), false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)
+            __atomic_compare_exchange_n(&(var), &(exp), (val), false, \
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)
     #define ATM_LOAD_PUBLISHED_LINK(var)    __atomic_load_n(&(var), __ATOMIC_ACQUIRE)
     #define ATM_FETCH_ADD(var, val)     __atomic_fetch_add(&(var), (val), MOR)
     #define ATM_FETCH_SUB(var, val)     __atomic_fetch_sub(&(var), (val), MOR)
@@ -540,7 +541,8 @@ insert_retry:
                 // `accessing_next` works as a spin-lock.
                 _sl_write_lock_an(prevs[layer]);
                 skiplist_node* exp = nexts[layer];
-                // Append-only readers acquire the published successor before accessing its key or links.
+                // Release order: `*_append_only` readers loading this link
+                // will see the initialized `node`.
                 if ( !ATM_PUBLISH_LINK(prevs[layer]->next[layer], exp, node) ) {
                     __SLD_P("%02x ASSERT ins %p[%d] -> %p (expected %p)\n",
                             (int)tid_hash, prevs[layer], cur_layer,
@@ -693,43 +695,83 @@ skiplist_node* skiplist_find_greater_or_equal(skiplist_raw *slist,
     return _sl_find(slist, query, GTEQ);
 }
 
-/** Search a pinned append-only list for an exact key or a lower bound, grabbing only the result. */
+// Same as `_sl_find`, but neither locks nor grabs the nodes on the search
+// path, only the returned node is grabbed. It is safe only when no node is
+// erased from `slist`. Concurrent insertion is allowed.
 static inline skiplist_node* _sl_find_append_only(skiplist_raw* slist,
                                                   skiplist_node* query,
                                                   _sl_find_mode mode)
 {
-    // All head levels exist after configuration. Starting here avoids reading the mutable layer count.
-    int layer = slist->max_layer - 1;
-    skiplist_node* current = &slist->head;
+    // All layers of `head` are linked, so start from the top
+    // instead of reading `top_layer` which can change concurrently.
+    int cur_layer = slist->max_layer - 1;
+    skiplist_node* cur_node = &slist->head;
     for (;;) {
-        skiplist_node* next = ATM_LOAD_PUBLISHED_LINK(current->next[layer]);
-        if (!_sl_valid_node(next)) {
-            // Match the general search's treatment of an insertion still publishing its levels.
+        skiplist_node* next_node =
+            ATM_LOAD_PUBLISHED_LINK(cur_node->next[cur_layer]);
+        if (!_sl_valid_node(next_node)) {
+            // Insertion of `next_node` is in progress.
             return _sl_find(slist, query, mode);
         }
-        const int cmp = _sl_cmp(slist, query, next);
-        if (cmp > 0) {
-            current = next;
-        } else if (cmp == 0 || layer == 0) {
-            if (next == &slist->tail || (mode == EQ && cmp != 0)) return NULL;
-            // The caller releases the result using the ordinary cursor API.
-            ATM_FETCH_ADD(next->ref_count, 1);
-            return next;
-        } else {
-            --layer;
+
+        int cmp = _sl_cmp(slist, query, next_node);
+        if (cmp > 0 || (cmp == 0 && mode == GT)) {
+            // => move to next node
+            cur_node = next_node;
+            continue;
         }
+        if (cmp == 0 && SMEQ <= mode && mode <= GTEQ) {
+            ATM_FETCH_ADD(next_node->ref_count, 1);
+            return next_node;
+        }
+
+        if (cur_layer) {
+            // non-bottom layer => go down
+            --cur_layer;
+            continue;
+        }
+
+        // bottom layer
+        skiplist_node* found = NULL;
+        if (mode < 0 && cur_node != &slist->head) {
+            // smaller mode
+            found = cur_node;
+        } else if (mode > 0 && next_node != &slist->tail) {
+            // greater mode
+            found = next_node;
+        }
+        if (found) ATM_FETCH_ADD(found->ref_count, 1);
+        return found;
     }
 }
 
-skiplist_node* skiplist_find_append_only(skiplist_raw* slist, skiplist_node* query)
+skiplist_node* skiplist_find_append_only(skiplist_raw* slist,
+                                         skiplist_node* query)
 {
     return _sl_find_append_only(slist, query, EQ);
+}
+
+skiplist_node* skiplist_find_smaller_or_equal_append_only(skiplist_raw* slist,
+                                                          skiplist_node* query)
+{
+    return _sl_find_append_only(slist, query, SMEQ);
 }
 
 skiplist_node* skiplist_find_greater_or_equal_append_only(skiplist_raw* slist,
                                                           skiplist_node* query)
 {
     return _sl_find_append_only(slist, query, GTEQ);
+}
+
+skiplist_node* skiplist_prev_append_only(skiplist_raw* slist,
+                                         skiplist_node* node)
+{
+    return _sl_find_append_only(slist, node, SM);
+}
+
+skiplist_node* skiplist_end_append_only(skiplist_raw* slist)
+{
+    return _sl_find_append_only(slist, &slist->tail, SM);
 }
 
 int skiplist_erase_node_passive(skiplist_raw *slist,

@@ -200,7 +200,8 @@ public:
             SMALLER = 1,
         };
 
-        /** Start a key iterator using the enclosing log iterator's bounds. The bytewise path borrows until close. */
+        // `start_key` and `end_key` are not copied,
+        // caller should keep them until `close()`.
         Status init(LogFile* l_file,
                     const SizedBuf& start_key,
                     const SizedBuf& end_key,
