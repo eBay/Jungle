@@ -130,6 +130,8 @@ public:
             SMALLER = 1,
         };
 
+        // `start_key` and `end_key` are not copied,
+        // caller should keep them until `close()`.
         Status init(const MemTable* m_table,
                     const SizedBuf& start_key,
                     const SizedBuf& end_key,
@@ -161,6 +163,7 @@ public:
         skiplist_node* cursor;
         uint64_t minSeq;
         uint64_t maxSeq;
+        // Refer to the caller's memory given to `init()`.
         SizedBuf startKey;
         SizedBuf endKey;
 
@@ -244,6 +247,8 @@ private:
     skiplist_raw* idxBySeq;
 
     // Index by key.
+    // Nodes are never erased until the destructor,
+    // so that `*_append_only` skiplist APIs can be used.
     skiplist_raw* idxByKey;
     // Bloom filter for key.
     BloomFilter* bfByKey;

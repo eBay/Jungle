@@ -668,6 +668,135 @@ int get_nearest_on_reopened_overlapping_tables_test() {
     return 0;
 }
 
+int get_by_prefix_binary_boundaries_test(bool custom_cmp) {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.logSectionOnly = true;
+    config.maxEntriesInLogFile = 2;
+    if (custom_cmp) {
+        // Lexicographical order, but through the custom cmp function.
+        config.cmpFunc = [](void* a, size_t len_a, void* b, size_t len_b, void*) {
+            return jungle::SizedBuf::cmp(jungle::SizedBuf(len_a, a),
+                                         jungle::SizedBuf(len_b, b));
+        };
+    }
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+
+    const std::string zero_ff{char(0), char(255)};
+    const std::string zero_ff_zero{char(0), char(255), char(0)};
+    const std::string zero_ff_ff{char(0), char(255), char(255)};
+    const std::string ff{char(255)};
+    const std::string ff_zero{char(255), char(0)};
+    const std::string ff_ff{char(255), char(255)};
+    const std::string boundary{char(1)};
+    const std::vector<std::string> keys{zero_ff_ff, ff_zero, zero_ff, ff_ff,
+                                        boundary, ff, zero_ff_zero};
+    // Put each key into a separate log file.
+    for (const auto& key : keys) {
+        CHK_Z(db->set(jungle::KV(key, std::string("value"))));
+        CHK_Z(db->sync(false));
+    }
+    CHK_Z(db->set(jungle::KV(zero_ff, std::string("newer"))));
+    CHK_Z(db->sync(false));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, filename, config));
+
+    auto check = [&](const std::string& prefix,
+                     const std::vector<std::string>& expected,
+                     bool stop) -> int {
+        std::vector<std::string> matches;
+        auto cb = [&](const jungle::SearchCbParams& params) {
+            const jungle::SizedBuf& key = params.rec.kv.key;
+            matches.emplace_back(reinterpret_cast<const char*>(key.data), key.size);
+            return stop ? jungle::SearchCbDecision::STOP
+                        : jungle::SearchCbDecision::NEXT;
+        };
+        jungle::Status s = db->getRecordsByPrefix(jungle::SizedBuf(prefix), cb);
+        if (expected.empty()) {
+            CHK_EQ(jungle::Status::KEY_NOT_FOUND, s.getValue());
+        } else {
+            CHK_Z(s);
+        }
+        CHK_EQ(expected.size(), matches.size());
+        for (size_t ii = 0; ii < expected.size(); ++ii) {
+            CHK_TRUE(expected[ii] == matches[ii]);
+        }
+        return 0;
+    };
+    CHK_Z(check(zero_ff, {zero_ff, zero_ff_zero, zero_ff_ff}, false));
+    CHK_Z(check(zero_ff, {zero_ff}, true));
+    CHK_Z(check(ff, {ff, ff_zero, ff_ff}, false));
+    CHK_Z(check({}, {zero_ff, zero_ff_zero, zero_ff_ff, boundary,
+                     ff, ff_zero, ff_ff}, false));
+    CHK_Z(check(boundary, {boundary}, false));
+    CHK_Z(check(std::string{char(2)}, {}, false));
+
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+int log_itr_keeps_bounds_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.logSectionOnly = true;
+    config.maxEntriesInLogFile = 2;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    for (int ii = 0; ii < 6; ++ii) {
+        std::string key = "key" + std::to_string(ii);
+        CHK_Z(db->set(jungle::KV(key, std::string("value"))));
+        CHK_Z(db->sync(false));
+    }
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, filename, config));
+
+    jungle::Iterator itr;
+    std::string start_key = "key2";
+    std::string end_key = "key3";
+    CHK_Z(itr.init(db, jungle::SizedBuf(start_key), jungle::SizedBuf(end_key)));
+    // Overwrite the given keys, the iterator should not be affected.
+    start_key.back() = '8';
+    end_key.back() = '0';
+
+    auto check = [&](const char* expected) -> int {
+        jungle::Record rec;
+        jungle::Record::Holder h(rec);
+        CHK_Z(itr.get(rec));
+        CHK_EQ(jungle::SizedBuf(expected), rec.kv.key);
+        return 0;
+    };
+    CHK_Z(check("key2"));
+    CHK_Z(itr.next());
+    CHK_Z(check("key3"));
+    CHK_NOT(itr.next());
+    CHK_Z(itr.seek(jungle::SizedBuf("key2")));
+    CHK_Z(check("key2"));
+    CHK_NOT(itr.prev());
+
+    // Backward searches.
+    CHK_Z(itr.gotoEnd());
+    CHK_Z(check("key3"));
+    CHK_Z(itr.prev());
+    CHK_Z(check("key2"));
+    CHK_Z(itr.seek(jungle::SizedBuf("key25"), jungle::Iterator::SMALLER));
+    CHK_Z(check("key2"));
+    CHK_Z(itr.seek(jungle::SizedBuf("key9"), jungle::Iterator::SMALLER));
+    CHK_Z(check("key3"));
+
+    CHK_Z(itr.close());
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
@@ -686,7 +815,12 @@ int main(int argc, char** argv) {
               get_by_prefix_out_of_order_delete_test);
     ts.doTest("get by prefix many tables test",
               get_by_prefix_many_tables_test);
+    ts.doTest("get by prefix binary boundaries test",
+              get_by_prefix_binary_boundaries_test,
+              TestRange<bool>({false, true}));
     ts.doTest("get nearest on reopened overlapping tables",
               get_nearest_on_reopened_overlapping_tables_test);
+    ts.doTest("log iterator keeps bounds test",
+              log_itr_keeps_bounds_test);
     return 0;
 }

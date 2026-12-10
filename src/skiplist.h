@@ -116,6 +116,22 @@ skiplist_node* skiplist_find_smaller_or_equal(skiplist_raw* slist,
 skiplist_node* skiplist_find_greater_or_equal(skiplist_raw* slist,
                                               skiplist_node* query);
 
+// Same as the APIs above, but they neither lock nor grab the nodes on the
+// search path, only the returned node is grabbed. Caller should guarantee
+// that no node is erased from `slist`. Concurrent insertion is allowed.
+skiplist_node* skiplist_find_append_only(skiplist_raw* slist,
+                                         skiplist_node* query);
+skiplist_node* skiplist_find_smaller_or_equal_append_only(skiplist_raw* slist,
+                                                          skiplist_node* query);
+skiplist_node* skiplist_find_greater_or_equal_append_only(skiplist_raw* slist,
+                                                          skiplist_node* query);
+skiplist_node* skiplist_next_append_only(skiplist_raw* slist,
+                                         skiplist_node* node);
+skiplist_node* skiplist_prev_append_only(skiplist_raw* slist,
+                                         skiplist_node* node);
+skiplist_node* skiplist_begin_append_only(skiplist_raw* slist);
+skiplist_node* skiplist_end_append_only(skiplist_raw* slist);
+
 int skiplist_erase_node_passive(skiplist_raw* slist,
                                 skiplist_node* node);
 int skiplist_erase_node(skiplist_raw *slist,
