@@ -35,17 +35,14 @@ LogMgr::Iterator::~Iterator() {
 }
 
 void LogMgr::Iterator::addLogFileItr(LogFileInfo* l_info, bool is_log_store_snapshot) {
-    LogFile::Iterator* l_itr = new LogFile::Iterator();
+    ItrItem* ctx = new ItrItem(l_info);
     if (type == BY_SEQ) {
-        l_itr->initSN(l_info->file, minSeqSnap, maxSeqSnap, is_log_store_snapshot);
+        ctx->lItr.initSN(l_info->file, minSeqSnap, maxSeqSnap, is_log_store_snapshot);
     } else if (type == BY_KEY) {
-        l_itr->init(l_info->file, startKey, endKey, minSeqSnap, maxSeqSnap);
+        ctx->lItr.init(l_info->file, startKey, endKey, minSeqSnap, maxSeqSnap);
     }
 
-    ItrItem* ctx = new ItrItem();
-    ctx->lInfo = l_info;
-    ctx->lItr = l_itr;
-    Status s = ctx->lItr->get(ctx->lastRec);
+    Status s = ctx->lItr.get(ctx->lastRec);
     if (s) {
         avl_cmp_func* cmp_func = (type == BY_SEQ)
                                  ? (ItrItem::cmpSeq)
@@ -188,10 +185,10 @@ Status LogMgr::Iterator::initInternal(DB* snap_handle,
                 // Free all resources.
                 for (auto& entry: itrs) {
                     ItrItem* ctx = entry;
-                    ctx->lItr->close();
-                    delete ctx->lItr;
-                    ctx->lInfo->done();
+                    ctx->lItr.close();
+                    LogFileInfo* file = ctx->lInfo;
                     delete ctx;
+                    file->done();
                 }
                 if (s) l_info->done();
                 retry_init = true;
@@ -228,8 +225,8 @@ Status LogMgr::Iterator::initInternal(DB* snap_handle,
     return Status();
 
    } catch (Status s) {
-    startKey.free();
-    endKey.free();
+    // Do not free `startKey` and `endKey` here, as child iterators
+    // refer to them. They will be freed by `close()`.
     return s;
    }
 }
@@ -248,8 +245,10 @@ Status LogMgr::Iterator::prev() {
 
     ItrItem* cur_item = _get_entry(windowCursor, ItrItem, an);
     uint64_t cur_seq = cur_item->lastRec.seqNum;
+    // Key bytes are in the memtable of the pinned log file,
+    // so they remain valid even after `lItr` moves.
     SizedBuf cur_key;
-    cur_key.alloc(cur_item->lastRec.kv.key);
+    cur_key.referTo(cur_item->lastRec.kv.key);
 
     // Do prev() for all iterators GTEQ windowCursor.
     // Note: opposite direction.
@@ -264,13 +263,13 @@ Status LogMgr::Iterator::prev() {
             if ( type == BY_KEY &&
                  cmpSizedBuf(item->lastRec.kv.key, cur_key) < 0 ) break;
             // Include tombstone.
-            s = item->lItr->prev(true);
+            s = item->lItr.prev(true);
         }
 
         if (s) {
             avl_remove(&curWindow, &item->an);
             item->flags = ItrItem::none;
-            s = item->lItr->get(item->lastRec);
+            s = item->lItr.get(item->lastRec);
             assert(s);
 
             avl_cmp_func* cmp_func = (type == BY_SEQ)
@@ -310,8 +309,6 @@ Status LogMgr::Iterator::prev() {
 
     if (last_valid_item) windowCursor = &last_valid_item->an;
 
-    cur_key.free();
-
     if (!windowCursor) {
         // Reached the end.
         windowCursor = avl_first(&curWindow);
@@ -325,8 +322,10 @@ Status LogMgr::Iterator::next() {
 
     ItrItem* cur_item = _get_entry(windowCursor, ItrItem, an);
     uint64_t cur_seq = cur_item->lastRec.seqNum;
+    // Key bytes are in the memtable of the pinned log file,
+    // so they remain valid even after `lItr` moves.
     SizedBuf cur_key;
-    cur_key.alloc(cur_item->lastRec.kv.key);
+    cur_key.referTo(cur_item->lastRec.kv.key);
 
     // Do next() for all iterators SMEQ windowCursor.
     avl_node* cursor = avl_first(&curWindow);
@@ -340,13 +339,13 @@ Status LogMgr::Iterator::next() {
             if ( type == BY_KEY &&
                  cmpSizedBuf(item->lastRec.kv.key, cur_key) > 0 ) break;
             // Include tombstone.
-            s = item->lItr->next(true);
+            s = item->lItr.next(true);
         }
 
         if (s) {
             avl_remove(&curWindow, &item->an);
             item->flags = ItrItem::none;
-            s = item->lItr->get(item->lastRec);
+            s = item->lItr.get(item->lastRec);
             assert(s);
 
             avl_cmp_func* cmp_func = (type == BY_SEQ)
@@ -379,8 +378,6 @@ Status LogMgr::Iterator::next() {
             break;
         }
     }
-
-    cur_key.free();
 
     if (!windowCursor) {
         // Reached the end.
@@ -469,18 +466,18 @@ Status LogMgr::Iterator::seekInternal
 
         if (goto_end) {
             // Goto end: special case.
-            s = item->lItr->gotoEnd();
+            s = item->lItr.gotoEnd();
 
         } else {
             if (type == BY_SEQ) {
-                s = item->lItr->seekSN(seqnum, (LogFile::Iterator::SeekOption)opt);
+                s = item->lItr.seekSN(seqnum, (LogFile::Iterator::SeekOption)opt);
             } else {
-                s = item->lItr->seek(key, (LogFile::Iterator::SeekOption)opt);
+                s = item->lItr.seek(key, (LogFile::Iterator::SeekOption)opt);
             }
         }
 
         if (s) {
-            s = item->lItr->get(item->lastRec);
+            s = item->lItr.get(item->lastRec);
             assert(s);
 
             int cmp = 0;
@@ -604,15 +601,17 @@ Status LogMgr::Iterator::close() {
 
     for (auto& entry: itrs) {
         ItrItem* ctx = entry;
-        ctx->lItr->close();
-        delete ctx->lItr;
+        ctx->lItr.close();
+        LogFileInfo* file = ctx->lInfo;
+        delete ctx;
         if (!snapLogList || lMgr->getDbConfig()->logSectionOnly) {
             // When 1) not a snapshot, or 2) snapshot in log store mode.
-            ctx->lInfo->done();
+            file->done();
         }
-        delete ctx;
     }
 
+    itrs.clear();
+    snapLogList = nullptr;
     lMgr = nullptr;
     windowCursor = nullptr;
     startKey.free();

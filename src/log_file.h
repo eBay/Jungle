@@ -200,6 +200,8 @@ public:
             SMALLER = 1,
         };
 
+        // `start_key` and `end_key` are not copied,
+        // caller should keep them until `close()`.
         Status init(LogFile* l_file,
                     const SizedBuf& start_key,
                     const SizedBuf& end_key,

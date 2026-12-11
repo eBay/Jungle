@@ -302,7 +302,10 @@ public:
             BY_SEQ = 1
         };
         struct ItrItem {
-            ItrItem() : flags(0x0), lInfo(nullptr), lItr(nullptr) {}
+            explicit ItrItem(LogFileInfo* info) : flags(0x0), lInfo(info) {}
+            // `lItr` holds a skiplist node reference, should not be copied.
+            ItrItem(const ItrItem&) = delete;
+            ItrItem& operator=(const ItrItem&) = delete;
             enum Flag {
                 none = 0x0,
                 no_more_prev = 0x1,
@@ -341,7 +344,8 @@ public:
             avl_node an;
             uint8_t flags;
             LogFileInfo* lInfo;
-            LogFile::Iterator* lItr;
+            // Should be closed before releasing `lInfo`.
+            LogFile::Iterator lItr;
             Record lastRec;
         };
 
