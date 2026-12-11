@@ -416,7 +416,7 @@ Status MemTable::updateMaxSeqNum(const uint64_t seq_num) {
 
 MemTable::RecNode* MemTable::findRecNode(Record* rec) {
     RecNode query(&rec->kv.key);
-    skiplist_node* cursor = skiplist_find(idxByKey, &query.snode);
+    skiplist_node* cursor = skiplist_find_append_only(idxByKey, &query.snode);
     RecNode* existing = _get_entry(cursor, RecNode, snode);
     return existing;
 }
@@ -544,7 +544,8 @@ Status MemTable::discardDirty(uint64_t seq_begin,
 
         // Find by key (there can be multiple items).
         RecNode key_query(&rec_seq->rec->kv.key);
-        skiplist_node* key_cursor = skiplist_find(idxByKey, &key_query.snode);
+        skiplist_node* key_cursor =
+            skiplist_find_append_only(idxByKey, &key_query.snode);
         if (key_cursor) {
             RecNode* rec_key = _get_entry(key_cursor, RecNode, snode);
             std::list<Record*> discarded = rec_key->discardRecords(seq_begin);
@@ -639,17 +640,17 @@ Status MemTable::getRecordByKeyInternal(const uint64_t chk,
     switch (s_opt) {
     default:
     case SearchOptions::EQUAL:
-        cursor = skiplist_find(idxByKey, &query.snode);
+        cursor = skiplist_find_append_only(idxByKey, &query.snode);
         break;
 
     case SearchOptions::GREATER:
     case SearchOptions::GREATER_OR_EQUAL:
-        cursor = skiplist_find_greater_or_equal(idxByKey, &query.snode);
+        cursor = skiplist_find_greater_or_equal_append_only(idxByKey, &query.snode);
         break;
 
     case SearchOptions::SMALLER:
     case SearchOptions::SMALLER_OR_EQUAL:
-        cursor = skiplist_find_smaller_or_equal(idxByKey, &query.snode);
+        cursor = skiplist_find_smaller_or_equal_append_only(idxByKey, &query.snode);
         break;
     }
     if (!cursor) return Status::KEY_NOT_FOUND;
@@ -661,9 +662,9 @@ Status MemTable::getRecordByKeyInternal(const uint64_t chk,
         while (SizedBuf::cmp(key, node->key) == 0) {
             skiplist_node* prev_cursor = cursor;
             if (s_opt == SearchOptions::GREATER) {
-                cursor = skiplist_next(idxByKey, prev_cursor);
+                cursor = skiplist_next_append_only(idxByKey, prev_cursor);
             } else {
-                cursor = skiplist_prev(idxByKey, prev_cursor);
+                cursor = skiplist_prev_append_only(idxByKey, prev_cursor);
             }
             skiplist_release_node(prev_cursor);
             if (!cursor) return Status::KEY_NOT_FOUND;
@@ -715,7 +716,7 @@ Status MemTable::getRecordsByPrefix(const uint64_t chk,
 
     RecNode query(&prefix);
     skiplist_node* cursor = nullptr;
-    cursor = skiplist_find_greater_or_equal(idxByKey, &query.snode);
+    cursor = skiplist_find_greater_or_equal_append_only(idxByKey, &query.snode);
     if (!cursor) return Status::KEY_NOT_FOUND;
 
     RecNode* node = _get_entry(cursor, RecNode, snode);
@@ -764,7 +765,7 @@ Status MemTable::getRecordsByPrefix(const uint64_t chk,
             }
         }
 
-        cursor = skiplist_next(idxByKey, &node->snode);
+        cursor = skiplist_next_append_only(idxByKey, &node->snode);
         skiplist_release_node(&node->snode);
 
         if (!cursor) break;
