@@ -26,6 +26,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <list>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -489,6 +490,7 @@ Status LogMgr::cloneManifest(DB* snap_handle,
     return Status();
 }
 
+/// Publish a new log only after its header has been written successfully.
 Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
                              LogFileInfoGuard& new_log_file_info)
 {
@@ -512,16 +514,22 @@ Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
 
         std::string l_filename =
                 LogFile::getLogFileName(opt.path, opt.prefixNum, new_log_num);
-        LogFile* l_new_file = new LogFile(this);
+        auto l_new_file = std::make_unique<LogFile>(this);
         l_new_file->setLogger(myLog);
         uint64_t start_seqnum = cur_log_file_info->file->getMaxSeqNum() + 1;
-        l_new_file->create( l_filename,
-                            opt.dbConfig->directIoOpt.enabled
-                                && FileOps::supportDirectIO()
-                            ? opt.fDirectOps : opt.fOps,
-                            new_log_num,
-                            start_seqnum );
-        mani->addNewLogFile(new_log_num, l_new_file, start_seqnum);
+        s = l_new_file->create( l_filename,
+                                db_config->directIoOpt.enabled
+                                    && FileOps::supportDirectIO()
+                                ? opt.fDirectOps : opt.fOps,
+                                new_log_num,
+                                start_seqnum );
+        if (s) s = mani->addNewLogFile(new_log_num, l_new_file.get(), start_seqnum);
+        if (!s) {
+            l_new_file.reset();
+            opt.fOps->remove(l_filename);
+            return s;
+        }
+        l_new_file.release();
         s = mani->setMaxLogFileNum(log_file_num, new_log_num);
         assert(s);
 
@@ -599,6 +607,7 @@ void LogMgr::execBackPressure(uint64_t elapsed_us) {
     }
 }
 
+/// Put one record into the selected log, returning any error creating a replacement file.
 Status LogMgr::setSN(const Record& rec) {
     Timer tt;
 
@@ -648,7 +657,7 @@ Status LogMgr::setSN(const Record& rec) {
     if ( !g_li->file->isValidToWrite() &&
          ( !getDbConfig()->allowOverwriteSeqNum ||
            !overwrite ) ) {
-        addNewLogFile(g_li, g_li);
+        EP( addNewLogFile(g_li, g_li) );
 
         DBMgr* dbm = DBMgr::getWithoutInit();
         if (dbm && dbm->isDebugCallbackEffective()) {
@@ -692,6 +701,7 @@ void LogMgr::unlockWriteMutex() {
     writeMutex.unlock();
 }
 
+/// Validate the single-database batch and rotate the log if needed before making any records visible.
 Status LogMgr::setMulti(const std::list<Record>& batch) {
     Timer tt;
     Status s;
@@ -716,7 +726,7 @@ Status LogMgr::setMulti(const std::list<Record>& batch) {
 
     EP( checkBatchValidity(batch) );
     uint64_t dummy64 = 0;
-    EP( setMultiInternal(batch, dummy64) );
+    EP( setMultiInternal(batch, dummy64, true) );
 
     gc_vs.gcNow();
     wm.unlock(); // -----------------------------------------------------------
@@ -799,8 +809,10 @@ Status LogMgr::checkBatchValidity(const std::list<Record>& batch)
     return Status();
 }
 
+/// Choose the file before applying a batch. A failed rotation leaves all the records pending with the caller.
 Status LogMgr::setMultiInternal(const std::list<Record>& batch,
-                                uint64_t& max_seq_out)
+                                uint64_t& max_seq_out,
+                                bool rotate_if_full)
 {
     Status s;
     DBMgr* dbm = DBMgr::getWithoutInit();
@@ -813,6 +825,9 @@ Status LogMgr::setMultiInternal(const std::list<Record>& batch,
         lf_info = mani->getLogFileInfoP(max_log_file_num);
     } while (!lf_info || lf_info->isRemoved());
     LogFileInfoGuard g_li(lf_info);
+    if (rotate_if_full && g_li->file->hasLogRecords() && !g_li->file->isValidToWrite()) {
+        EP( addNewLogFile(g_li, g_li) );
+    }
 
     for (auto& entry: batch) {
         const Record& rr = entry;

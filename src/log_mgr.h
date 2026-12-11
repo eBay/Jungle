@@ -176,8 +176,10 @@ public:
 
     Status checkBatchValidity(const std::list<Record>& batch);
 
+    /// Append one batch to a single log file. A single-DB batch can rotate before writing its first record.
     Status setMultiInternal(const std::list<Record>& batch,
-                            uint64_t& max_seq_out);
+                            uint64_t& max_seq_out,
+                            bool rotate_if_full = false);
 
     Status setSN(const Record& rec);
 
