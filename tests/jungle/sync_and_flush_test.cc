@@ -20,7 +20,78 @@ limitations under the License.
 
 #include <stdio.h>
 
+#ifdef __linux__
+#include <filesystem>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 namespace sync_and_flush_test {
+
+#ifdef __linux__
+/// Force a partial POSIX log write, retry sync, then reopen a copy taken before closing the writer.
+int retry_partial_log_sync_in_child(const std::string& path) {
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    CHK_Z(jungle::init(global));
+    jungle::DBConfig config;
+    config.logSectionOnly = true;
+    config.directIoOpt.enabled = false;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_Z(db->set(jungle::KV("before", "original")));
+    CHK_Z(db->sync(true));
+
+    const auto wal_path = std::filesystem::path(path) / "log0000_00000000";
+    const auto synced_size = std::filesystem::file_size(wal_path);
+    const std::string payload(512, 'x');
+    CHK_Z(db->set(jungle::KV("retry", payload)));
+
+    struct rlimit prior_limit;
+    CHK_Z(getrlimit(RLIMIT_FSIZE, &prior_limit));
+    struct rlimit short_limit = prior_limit;
+    short_limit.rlim_cur = synced_size + 32;
+    CHK_OK(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
+    CHK_Z(setrlimit(RLIMIT_FSIZE, &short_limit));
+    const jungle::Status failed_sync = db->sync(true);
+    CHK_Z(setrlimit(RLIMIT_FSIZE, &prior_limit));
+    CHK_FALSE(failed_sync.ok());
+
+    CHK_Z(db->sync(true));
+    const std::string clone = path + "_reopen";
+    TestSuite::copyfile(path, clone);
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, clone, config));
+    jungle::SizedBuf value;
+    jungle::SizedBuf::Holder free_value(value);
+    CHK_Z(db->get("before", value));
+    CHK_EQ(std::string("original"), value.toString());
+    value.free();
+    CHK_Z(db->get("retry", value));
+    CHK_EQ(payload, value.toString());
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    return 0;
+}
+
+/// Isolate the file-size limit, signal disposition and Jungle instance from the main test process.
+int retry_partial_log_sync_test() {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    const pid_t child = fork();
+    CHK_OK(child >= 0);
+    if (child == 0) {
+        _exit(retry_partial_log_sync_in_child(path) == 0 ? 0 : 1);
+    }
+    int child_status = 0;
+    CHK_EQ(child, waitpid(child, &child_status, 0));
+    CHK_Z(child_status);
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+#endif
 
 int async_flush_test_cb(size_t* counter,
                         size_t expected_count,
@@ -948,6 +1019,9 @@ int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
     //ts.options.printTestMessage = true;
+#ifdef __linux__
+    ts.doTest("retry partial POSIX log sync", retry_partial_log_sync_test);
+#endif
     ts.doTest("async flush test", async_flush_test);
     ts.doTest("async flush verbose test", async_flush_verbose_test,
               TestRange<bool>( {false, true} ) );
