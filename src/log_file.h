@@ -292,7 +292,7 @@ private:
 
     // Offset of a failed POSIX flush.
     // A retry must rewind here before appending again.
-    cs_off_t unfinishedAppendOffset = -1;
+    cs_off_t unfinishedAppendOffset;
 
     // Timer for last access.
     Timer lastAcc;

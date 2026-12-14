@@ -39,6 +39,7 @@ LogFile::LogFile(LogMgr* log_mgr)
     , memtablePurged(false)
     , logMgr(log_mgr)
     , fileSize(0)
+    , unfinishedAppendOffset(-1)
     , myLog(nullptr)
 {}
 
