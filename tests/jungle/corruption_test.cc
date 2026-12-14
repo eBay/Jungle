@@ -23,6 +23,11 @@ limitations under the License.
 
 #include <stdio.h>
 
+#ifdef __linux__
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace corruption_test {
 
 static int truncate_file(const std::string& filename,
@@ -863,6 +868,46 @@ int not_existing_log_file_test() {
     return 0;
 }
 
+#ifdef __linux__
+/**
+ * Fail recovery, instead of registering a log file without its memtable,
+ * when the only invalid log file cannot be replaced.
+ */
+int unremovable_invalid_log_file_test() {
+    // Directory permissions do not stop root from removing the file.
+    if (geteuid() == 0) return 0;
+
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+
+    jungle::DB* db;
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config)
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(db->set(jungle::KV("k0", "v0")));
+    CHK_Z(db->sync(false));
+    CHK_Z(jungle::DB::close(db));
+
+    // Lose the contents of the only log file, and forbid removing it.
+    std::string log_file = filename + "/log0000_00000000";
+    CHK_Z(truncate(log_file.c_str(), 0));
+    CHK_Z(chmod(filename.c_str(), 0555));
+    jungle::Status s = jungle::DB::open(&db, filename, config);
+    CHK_Z(chmod(filename.c_str(), 0755));
+    CHK_FALSE(s.ok());
+
+    // Once the file can be removed, recovery replaces it.
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(db->set(jungle::KV("k1", "v1")));
+    CHK_Z(jungle::DB::close(db));
+
+    CHK_Z(jungle::shutdown());
+
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+#endif
+
 int wrong_manifest_test(bool log_section) {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
@@ -1632,6 +1677,11 @@ int main(int argc, char** argv) {
 
     ts.doTest("not existing log file test",
               not_existing_log_file_test);
+
+#ifdef __linux__
+    ts.doTest("unremovable invalid log file test",
+              unremovable_invalid_log_file_test);
+#endif
 
     ts.doTest("wrong manifest test",
               wrong_manifest_test,

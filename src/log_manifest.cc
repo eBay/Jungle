@@ -685,7 +685,14 @@ Status LogManifest::load(const std::string& path,
                 // NOTE: `start_seq_num` will be re-synced with tables
                 //       after table loading is done. So it is safe to
                 //       set it to 0 here.
-                l_file->create(l_filename, fLogOps, l_file_num, 0);
+                s = l_file->create(l_filename, fLogOps, l_file_num, 0);
+                if (!s) {
+                    // Do not register a log file without its memtable.
+                    _s_err(myLog) << "failed to create log file "
+                                  << l_file_num << ": " << s;
+                    delete l_file;
+                    throw s;
+                }
 
                 _log_warn(myLog, "no log file is found due to previous crash, "
                           "created new log file %zu", l_file_num);
