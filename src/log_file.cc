@@ -39,6 +39,7 @@ LogFile::LogFile(LogMgr* log_mgr)
     , memtablePurged(false)
     , logMgr(log_mgr)
     , fileSize(0)
+    , unfinishedAppendOffset(-1)
     , myLog(nullptr)
 {}
 
@@ -178,6 +179,7 @@ Status LogFile::create(const std::string& _filename,
     ss.putU32(LOGFILE_VERSION);
     EP( fOps->append(fHandle, fbuf.data, ss.pos()) );
     EP( fOps->flush(fHandle) );
+    fileSize = fOps->eof(fHandle);
 
     if (okToCloseFHandle()) {
         EP( closeFHandle() );
@@ -346,6 +348,9 @@ Status LogFile::truncateAndSync(FileOps* f_ops,
     return s;
 }
 
+/**
+ * Truncate the file before publishing the rolled-back sequence state.
+ */
 Status LogFile::truncate(uint64_t seq_upto) {
     Status s;
     // Open log file
@@ -380,14 +385,6 @@ Status LogFile::truncate(uint64_t seq_upto) {
         uint64_t offset_to_truncate = 0;
         MemTable::findOffsetOfSeq(myLog, ss, seq_upto, offset_to_truncate);
 
-        if (mTable) {
-            mTable->maxSeqNum = seq_upto;
-            mTable->syncedSeqNum = seq_upto;
-            mTable->seqNumAlloc = seq_upto;
-        }
-        memTableOnFileMeta.maxSeq = seq_upto;
-        memTableOnFileMeta.syncedSeq = seq_upto;
-
         if (!offset_to_truncate) {
             if (okToCloseFHandle()) {
                 EP( closeFHandle() );
@@ -396,7 +393,15 @@ Status LogFile::truncate(uint64_t seq_upto) {
         }
 
         // Truncate.
-        fOps->ftruncate(fHandle, offset_to_truncate);
+        TC( fOps->ftruncate(fHandle, offset_to_truncate) );
+        fileSize = fOps->eof(fHandle);
+        if (mTable) {
+            mTable->maxSeqNum = seq_upto;
+            mTable->syncedSeqNum = seq_upto;
+            mTable->seqNumAlloc = seq_upto;
+        }
+        memTableOnFileMeta.maxSeq = seq_upto;
+        memTableOnFileMeta.syncedSeq = seq_upto;
 
         if (okToCloseFHandle()) {
             EP( closeFHandle() );
@@ -489,16 +494,23 @@ Status LogFile::getPrefix(const uint64_t chk,
     return Status();
 }
 
+/**
+ * Flush pending records and keep each POSIX retry
+ * at the last complete file boundary.
+ */
 Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
    touch();
    // Skip unnecessary flushing
-   if (immutable && !fHandle && isSynced()) {
+   if (immutable && !fHandle && isSynced() && unfinishedAppendOffset < 0) {
        _log_debug(myLog,
                   "skip unnecessary flushing to file %s %ld",
                   filename.c_str(), logFileNum);
        return Status();
    }
 
+  const bool posix_append = !logMgr->getDbConfig()->directIoOpt.enabled ||
+                            !FileOps::supportDirectIO();
+  cs_off_t append_start = -1;
   try {
     Status s;
     if (!fHandle) {
@@ -531,6 +543,10 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
     return Status();
 
 #else
+    if (unfinishedAppendOffset >= 0) {
+        TC( rewindUnfinishedAppend() );
+    }
+
     // Writing into pre-exist file needs to check integrity
     if (IntegrityTypes::UNKNOWN == integrity) {
         std::string message;
@@ -574,6 +590,8 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
                         // Treat it corrupted if failed to remove padding bytes
                         integrity = IntegrityTypes::CORRUPTED;
                         message = "failed to remove padding bytes";
+                    } else {
+                        fileSize = padding_start_pos;
                     }
                 }
             }
@@ -595,6 +613,10 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
         return Status();
     }
 
+    append_start = static_cast<cs_off_t>(fileSize);
+    // A failed POSIX append is rewound to `append_start`,
+    // so `fileSize` should match the actual end of file.
+    assert(!posix_append || append_start == fOps->eof(fHandle));
     RwSerializer rws(fOps, fHandle, true);
 
     TC( mTable->flush(rws, upto, flushed_seq_out) );
@@ -603,6 +625,7 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
     TC( fOps->flush(fHandle) );
 
     fileSize = fOps->eof(fHandle);
+    append_start = -1;
     if (okToCloseFHandle()) {
         TC( closeFHandle() );
     }
@@ -610,11 +633,36 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
 #endif
 
   } catch (Status s) {
+    if (append_start >= 0 && posix_append) {
+        // The failed write may have appended part of a record. Restore the whole flush boundary.
+        unfinishedAppendOffset = append_start;
+        {
+            mGuard lock(mTable->checkpointsLock);
+            mTable->checkpointsDirty = true;
+        }
+        rewindUnfinishedAppend();
+    }
     if (okToCloseFHandle()) {
         closeFHandle();
     }
     return s;
   }
+}
+
+/**
+ * Truncate an incomplete POSIX append.
+ * Preserve the offset across repeated truncation failures.
+ */
+Status LogFile::rewindUnfinishedAppend() {
+    Status s = fOps->ftruncate(fHandle, unfinishedAppendOffset);
+    if (!s) {
+        _log_err(myLog, "failed to rewind log file %s to %lld: %s",
+                 filename.c_str(), static_cast<long long>(unfinishedAppendOffset), s.toString().c_str());
+        return s;
+    }
+    fileSize = unfinishedAppendOffset;
+    unfinishedAppendOffset = -1;
+    return Status();
 }
 
 Status LogFile::purgeMemTable() {

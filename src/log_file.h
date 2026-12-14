@@ -252,6 +252,12 @@ private:
 
     bool okToCloseFHandle();
 
+    /**
+     * Remove the incomplete tail and clear the saved offset
+     * only after truncation succeeds.
+     */
+    Status rewindUnfinishedAppend();
+
 // === VARIABLES
 
     // Log file number.
@@ -289,6 +295,10 @@ private:
 
     // Current file size.
     uint64_t fileSize;
+
+    // Offset of a failed POSIX flush.
+    // A retry must rewind here before appending again.
+    cs_off_t unfinishedAppendOffset;
 
     // Timer for last access.
     Timer lastAcc;
