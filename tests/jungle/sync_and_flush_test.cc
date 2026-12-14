@@ -16,6 +16,8 @@ limitations under the License.
 
 #include "jungle_test_common.h"
 
+#include <algorithm>
+#include <list>
 #include <vector>
 
 #include <stdio.h>
@@ -56,7 +58,6 @@ int retry_partial_log_sync_in_child(const std::string& path) {
     global.numFlusherThreads = 0;
     CHK_Z(jungle::init(global));
     jungle::DBConfig config;
-    config.logSectionOnly = true;
     config.directIoOpt.enabled = false;
     jungle::DB* db = nullptr;
     CHK_Z(jungle::DB::open(&db, path, config));
@@ -92,6 +93,17 @@ int retry_partial_log_sync_in_child(const std::string& path) {
     fail_ftruncate = false;
 
     CHK_Z(db->sync(true));
+
+    // A checkpoint-only flush failing at its flush marker
+    // should write the checkpoint again on retry.
+    short_limit.rlim_cur = std::filesystem::file_size(wal_path) + 24;
+    uint64_t chk_seq = 0;
+    CHK_Z(setrlimit(RLIMIT_FSIZE, &short_limit));
+    const jungle::Status failed_chk = db->checkpoint(chk_seq);
+    CHK_Z(setrlimit(RLIMIT_FSIZE, &prior_limit));
+    CHK_FALSE(failed_chk.ok());
+    CHK_Z(db->sync(true));
+
     const std::string clone = path + "_reopen";
     TestSuite::copyfile(path, clone);
     CHK_Z(jungle::DB::close(db));
@@ -103,6 +115,9 @@ int retry_partial_log_sync_in_child(const std::string& path) {
     value.free();
     CHK_Z(db->get("retry", value));
     CHK_EQ(payload, value.toString());
+    std::list<uint64_t> chks;
+    CHK_Z(db->getCheckpoints(chks));
+    CHK_TRUE(std::find(chks.begin(), chks.end(), chk_seq) != chks.end());
     CHK_Z(jungle::DB::close(db));
     CHK_Z(jungle::shutdown());
     return 0;
