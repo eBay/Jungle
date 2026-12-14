@@ -21,11 +21,27 @@ limitations under the License.
 #include <stdio.h>
 
 #ifdef __linux__
+#include <atomic>
+#include <dlfcn.h>
 #include <filesystem>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+// Fail `ftruncate` while set, to block the rewind of a partial append.
+static std::atomic<bool> fail_ftruncate(false);
+
+extern "C" int ftruncate(int fd, off_t length) {
+    using ftruncate_fn = int (*)(int, off_t);
+    static ftruncate_fn real_ftruncate =
+        reinterpret_cast<ftruncate_fn>(dlsym(RTLD_NEXT, "ftruncate"));
+    if (fail_ftruncate) {
+        errno = EIO;
+        return -1;
+    }
+    return real_ftruncate(fd, length);
+}
 #endif
 
 namespace sync_and_flush_test {
@@ -57,10 +73,23 @@ int retry_partial_log_sync_in_child(const std::string& path) {
     struct rlimit short_limit = prior_limit;
     short_limit.rlim_cur = synced_size + 32;
     CHK_OK(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
+    uint64_t synced_seq = 0;
+    CHK_Z(db->getLastSyncedSeqNum(synced_seq));
+    fail_ftruncate = true;
     CHK_Z(setrlimit(RLIMIT_FSIZE, &short_limit));
     const jungle::Status failed_sync = db->sync(true);
     CHK_Z(setrlimit(RLIMIT_FSIZE, &prior_limit));
     CHK_FALSE(failed_sync.ok());
+
+    // While the rewind keeps failing, retry neither appends nor advances sync.
+    const auto torn_size = std::filesystem::file_size(wal_path);
+    CHK_GT(torn_size, synced_size);
+    CHK_FALSE(db->sync(true).ok());
+    CHK_EQ(torn_size, std::filesystem::file_size(wal_path));
+    uint64_t blocked_seq = 0;
+    CHK_Z(db->getLastSyncedSeqNum(blocked_seq));
+    CHK_EQ(synced_seq, blocked_seq);
+    fail_ftruncate = false;
 
     CHK_Z(db->sync(true));
     const std::string clone = path + "_reopen";
