@@ -343,7 +343,9 @@ Status LogFile::truncateAndSync(FileOps* f_ops,
     return s;
 }
 
-/// Truncate the file before publishing the rolled-back sequence state.
+/**
+ * Truncate the file before publishing the rolled-back sequence state.
+ */
 Status LogFile::truncate(uint64_t seq_upto) {
     Status s;
     // Open log file
@@ -487,7 +489,10 @@ Status LogFile::getPrefix(const uint64_t chk,
     return Status();
 }
 
-/// Flush pending records and keep each POSIX retry at the last complete file boundary.
+/**
+ * Flush pending records and keep each POSIX retry
+ * at the last complete file boundary.
+ */
 Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
    touch();
    // Skip unnecessary flushing
@@ -498,6 +503,8 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
        return Status();
    }
 
+  const bool posix_append = !logMgr->getDbConfig()->directIoOpt.enabled ||
+                            !FileOps::supportDirectIO();
   cs_off_t append_start = -1;
   try {
     Status s;
@@ -509,6 +516,28 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
         TC( openFHandle() );
     }
     assert(fHandle);
+
+#if 0
+    // Memory buffer based approach.
+    SizedBuf a_buf(4096);
+    SizedBuf::Holder h_a_buf(a_buf);
+
+    RwSerializer rws(&a_buf);
+
+    TC( mTable->flush(rws) );
+    TC( mTable->appendFlushMarker(rws) );
+
+    // Append at the end.
+    size_t last_pos = fOps->eof(fHandle);
+    TC( fOps->pwrite(fHandle, a_buf.data, rws.pos(), last_pos) );
+
+    fileSize = fOps->eof(fHandle);
+    if (immutable) {
+        TC( closeFHandle() );
+    }
+    return Status();
+
+#else
     if (unfinishedAppendOffset >= 0) {
         TC( rewindUnfinishedAppend() );
     }
@@ -580,6 +609,9 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
     }
 
     append_start = static_cast<cs_off_t>(fileSize);
+    // A failed POSIX append is rewound to `append_start`,
+    // so `fileSize` should match the actual end of file.
+    assert(!posix_append || append_start == fOps->eof(fHandle));
     RwSerializer rws(fOps, fHandle, true);
 
     TC( mTable->flush(rws, upto, flushed_seq_out) );
@@ -593,10 +625,10 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
         TC( closeFHandle() );
     }
     return Status();
+#endif
 
   } catch (Status s) {
-    if (append_start >= 0 &&
-        (!logMgr->getDbConfig()->directIoOpt.enabled || !FileOps::supportDirectIO())) {
+    if (append_start >= 0 && posix_append) {
         // The failed write may have appended part of a record. Restore the whole flush boundary.
         unfinishedAppendOffset = append_start;
         {
@@ -612,7 +644,10 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
   }
 }
 
-/// Truncate an incomplete POSIX append. Preserve the offset across repeated truncation failures.
+/**
+ * Truncate an incomplete POSIX append.
+ * Preserve the offset across repeated truncation failures.
+ */
 Status LogFile::rewindUnfinishedAppend() {
     Status s = fOps->ftruncate(fHandle, unfinishedAppendOffset);
     if (!s) {

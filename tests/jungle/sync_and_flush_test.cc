@@ -31,7 +31,10 @@ limitations under the License.
 namespace sync_and_flush_test {
 
 #ifdef __linux__
-/// Force a partial POSIX log write, retry sync, then reopen a copy taken before closing the writer.
+/**
+ * Force a partial POSIX log write, retry sync,
+ * then reopen a copy taken before closing the writer.
+ */
 int retry_partial_log_sync_in_child(const std::string& path) {
     jungle::GlobalConfig global;
     global.numFlusherThreads = 0;
@@ -76,7 +79,10 @@ int retry_partial_log_sync_in_child(const std::string& path) {
     return 0;
 }
 
-/// Isolate the file-size limit, signal disposition and Jungle instance from the main test process.
+/**
+ * Isolate the file-size limit, signal disposition and Jungle instance
+ * from the main test process.
+ */
 int retry_partial_log_sync_test() {
     std::string path;
     TEST_SUITE_PREPARE_PATH(path);
