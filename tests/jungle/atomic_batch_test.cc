@@ -173,7 +173,10 @@ int global_batch_with_readers_test() {
 }
 
 #ifdef __linux__
-/// Force a short write to a new WAL header, then verify the complete retry after reopen.
+/**
+ * Force a short write to a new WAL header, then verify the complete retry after
+ * reopen.
+ */
 int retry_wal_rollover_in_child(const std::string& path, bool batch) {
     jungle::GlobalConfig global;
     global.numFlusherThreads = 0;
@@ -189,7 +192,8 @@ int retry_wal_rollover_in_child(const std::string& path, bool batch) {
     std::list<jungle::Record> records(2);
     records.front().kv = jungle::KV(jungle::SizedBuf("first"), jungle::SizedBuf("one"));
     records.back().kv = jungle::KV(jungle::SizedBuf("second"), jungle::SizedBuf("two"));
-    /// Apply the same record through each supported single-database write entry point.
+    // Apply the same record through each supported single-database write entry
+    // point.
     const auto write = [&] { return batch ? db->setRecordBatch(records) : db->set(records.front().kv); };
 
     struct rlimit prior_limit;
@@ -227,7 +231,9 @@ int retry_wal_rollover_in_child(const std::string& path, bool batch) {
     return 0;
 }
 
-/// Keep the file-size limit and the test writer in a separate process.
+/**
+ * Keep the file-size limit and the test writer in a separate process.
+ */
 int retry_wal_rollover_test(bool batch) {
     std::string path;
     TEST_SUITE_PREPARE_PATH(path);
@@ -244,7 +250,10 @@ int retry_wal_rollover_test(bool batch) {
 }
 #endif
 
-/// Reuse an empty recovered WAL when a record batch already fits in its reserved sequence range.
+/**
+ * Reuse an empty recovered WAL when a record batch already fits in its reserved
+ * sequence range.
+ */
 int batch_reuses_recovered_empty_wal_test() {
     std::string path;
     TEST_SUITE_PREPARE_PATH(path);
@@ -283,6 +292,44 @@ int batch_reuses_recovered_empty_wal_test() {
     return 0;
 }
 
+/**
+ * Invoke the new log file callback when a single-DB batch rotates a full log.
+ */
+int batch_rotation_invokes_callback_test() {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    CHK_Z(jungle::init(global));
+    jungle::DBConfig config;
+    config.maxEntriesInLogFile = 1;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, path, config));
+
+    size_t num_new_log_files = 0;
+    jungle::DebugParams dp;
+    dp.addNewLogFileCb = [&](const jungle::DebugParams::GenericCbParams& pp) {
+        num_new_log_files++;
+    };
+    jungle::DB::setDebugParams(dp);
+    jungle::DB::enableDebugCallbacks(true);
+
+    std::list<jungle::Record> records(2);
+    records.front().kv = jungle::KV(jungle::SizedBuf("a"), jungle::SizedBuf("one"));
+    records.back().kv = jungle::KV(jungle::SizedBuf("b"), jungle::SizedBuf("two"));
+    // The first batch fits in the empty log, the second one rotates it.
+    CHK_Z(db->setRecordBatch(records));
+    CHK_EQ(0, num_new_log_files);
+    CHK_Z(db->setRecordBatch(records));
+    CHK_EQ(1, num_new_log_files);
+
+    jungle::DB::enableDebugCallbacks(false);
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
@@ -292,6 +339,7 @@ int main(int argc, char** argv) {
 #endif
     ts.doTest("global batch with multiple readers test", global_batch_with_readers_test);
     ts.doTest("batch reuses recovered empty WAL", batch_reuses_recovered_empty_wal_test);
+    ts.doTest("batch rotation invokes callback", batch_rotation_invokes_callback_test);
 
     return 0;
 }

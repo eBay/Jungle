@@ -132,7 +132,10 @@ uint64_t LogFile::getLastAcc() {
     return lastAcc.getUs();
 }
 
-/// Create a new log header, replacing a previous unregistered file only after unlink succeeds.
+/**
+ * Create a new log header, replacing a previous unregistered file only after
+ * unlink succeeds.
+ */
 Status LogFile::create(const std::string& _filename,
                        FileOps* _f_ops,
                        const uint64_t log_file_num,
@@ -656,7 +659,10 @@ uint64_t LogFile::getMemTableSize() const {
     return mTable ? mTable->size() : 0;
 }
 
-/// An empty recovered WAL retains its reserved start sequence and can accept the next batch.
+/**
+ * An empty recovered WAL retains its reserved start sequence and can accept the
+ * next batch.
+ */
 bool LogFile::hasLogRecords() const {
     return mTable && mTable->getNumLogs();
 }

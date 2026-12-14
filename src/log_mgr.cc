@@ -490,7 +490,9 @@ Status LogMgr::cloneManifest(DB* snap_handle,
     return Status();
 }
 
-/// Publish a new log only after its header has been written successfully.
+/**
+ * Publish a new log only after its header has been written successfully.
+ */
 Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
                              LogFileInfoGuard& new_log_file_info)
 {
@@ -557,6 +559,15 @@ Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
 
     // Next `sync()` call should sync manifest file, regardless of `skipManifestSync`.
     needSkippedManiSync = true;
+
+    DBMgr* dbm = DBMgr::getWithoutInit();
+    if (dbm && dbm->isDebugCallbackEffective()) {
+        DebugParams dp = dbm->getDebugParams();
+        if (dp.addNewLogFileCb) {
+            DebugParams::GenericCbParams p;
+            dp.addNewLogFileCb(p);
+        }
+    }
     return Status();
 }
 
@@ -607,7 +618,10 @@ void LogMgr::execBackPressure(uint64_t elapsed_us) {
     }
 }
 
-/// Put one record into the selected log, returning any error creating a replacement file.
+/**
+ * Put one record into the selected log, returning any error creating a
+ * replacement file.
+ */
 Status LogMgr::setSN(const Record& rec) {
     Timer tt;
 
@@ -658,15 +672,6 @@ Status LogMgr::setSN(const Record& rec) {
          ( !getDbConfig()->allowOverwriteSeqNum ||
            !overwrite ) ) {
         EP( addNewLogFile(g_li, g_li) );
-
-        DBMgr* dbm = DBMgr::getWithoutInit();
-        if (dbm && dbm->isDebugCallbackEffective()) {
-            DebugParams dp = dbm->getDebugParams();
-            if (dp.addNewLogFileCb) {
-                DebugParams::GenericCbParams p;
-                dp.addNewLogFileCb(p);
-            }
-        }
     }
 
     EP(g_li->file->setSN(rec));
@@ -701,7 +706,10 @@ void LogMgr::unlockWriteMutex() {
     writeMutex.unlock();
 }
 
-/// Validate the single-database batch and rotate the log if needed before making any records visible.
+/**
+ * Validate the single-database batch and rotate the log if needed before making
+ * any records visible.
+ */
 Status LogMgr::setMulti(const std::list<Record>& batch) {
     Timer tt;
     Status s;
@@ -809,7 +817,10 @@ Status LogMgr::checkBatchValidity(const std::list<Record>& batch)
     return Status();
 }
 
-/// Choose the file before applying a batch. A failed rotation leaves all the records pending with the caller.
+/**
+ * Choose the file before applying a batch. A failed rotation leaves all the
+ * records pending with the caller.
+ */
 Status LogMgr::setMultiInternal(const std::list<Record>& batch,
                                 uint64_t& max_seq_out,
                                 bool rotate_if_full)
