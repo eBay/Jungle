@@ -536,6 +536,37 @@ bool TableMgr::isAnyTableRemoved(const std::list<TableInfo*>& tables) {
     return false;
 }
 
+bool TableMgr::isPrevTable(size_t level,
+                           TableInfo* prev_table,
+                           TableInfo* table)
+{
+    std::list<TableInfo*> tables;
+    SizedBuf empty_key;
+    {   // WARNING: See the comment at `mani->removeTableFile` in `compactLevelItr`.
+        std::lock_guard<std::mutex> l(mani->getLock());
+        mani->getTablesRange(level, empty_key, empty_key, tables);
+    }
+
+    TableInfo* cur_prev = nullptr;
+    bool found = false;
+    for (TableInfo* tt: tables) {
+        if (tt == table) {
+            found = true;
+            break;
+        }
+        cur_prev = tt;
+    }
+    for (TableInfo* tt: tables) tt->done();
+
+    if (found && cur_prev == prev_table) return true;
+
+    _log_info( myLog, "table %zu_%zu is no longer right before "
+               "table %zu_%zu at level %zu",
+               opt.prefixNum, prev_table->number,
+               opt.prefixNum, table->number, level );
+    return false;
+}
+
 Status TableMgr::removeStaleFiles() {
     // Do nothing in read only mode.
     if (getDbConfig()->readOnly) return Status();
