@@ -174,7 +174,7 @@ public:
             return memcmp(l.data, r.data, l.size);
         } else {
             size_t len = std::min(l.size, r.size);
-            int cmp = memcmp(l.data, r.data, len);
+            int cmp = len ? memcmp(l.data, r.data, len) : 0;
             if (cmp != 0) return cmp;
             else {
                 return (int)((int)l.size - (int)r.size);

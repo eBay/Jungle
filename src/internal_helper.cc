@@ -128,6 +128,12 @@ Status RwSerializer::putU32(uint32_t val) {
     return s;
 }
 
+Status RwSerializer::putU24(uint32_t val) {
+    // Lower 3 bytes of `val`, big endian.
+    uint32_t e32 = _enc(val);
+    return put(((uint8_t*)&e32) + 1, 3);
+}
+
 Status RwSerializer::putU16(uint16_t val) {
     uint64_t off = pos();
     Status s;
@@ -156,6 +162,23 @@ Status RwSerializer::putU8(uint8_t val) {
     }
     if (s) pos(off);
     return s;
+}
+
+Status RwSerializer::putUVar(uint64_t val) {
+    //   << Format >>
+    // length (L)       1 byte
+    // data             L bytes, big endian
+    //
+    // e.g.)
+    //   0x0    -> 0x00
+    //   0x1    -> 0x01 0x01
+    //   0x123  -> 0x02 0x01 0x23
+    uint8_t buf[1 + sizeof(uint64_t)];
+    size_t len = estUVarSize(val) - 1;
+    buf[0] = len;
+    uint64_t e64 = _enc(val);
+    memcpy(buf + 1, ((uint8_t*)&e64) + sizeof(e64) - len, len);
+    return put(buf, 1 + len);
 }
 
 Status RwSerializer::get(void* data, size_t size) {
@@ -224,6 +247,16 @@ uint32_t RwSerializer::getU32(Status& s_out) {
     return val;
 }
 
+uint32_t RwSerializer::getU24(Status& s_out) {
+    uint32_t val = 0;
+    Status s = get(((uint8_t*)&val) + 1, 3);
+    if (!s) {
+        s_out = s;
+        return 0;
+    }
+    return _dec(val);
+}
+
 uint16_t RwSerializer::getU16(Status& s_out) {
     uint64_t off = pos();
     uint16_t val = 0;
@@ -254,6 +287,34 @@ uint8_t RwSerializer::getU8(Status& s_out) {
     }
     if (s_out) pos(off);
     return val;
+}
+
+uint64_t RwSerializer::getUVar(Status& s_out) {
+    uint64_t off = pos();
+    Status s;
+    uint8_t len = getU8(s);
+    if (s && len > sizeof(uint64_t)) s = Status::INVALID_RECORD;
+
+    uint64_t val = 0;
+    if (s && len) {
+        s = get(((uint8_t*)&val) + sizeof(val) - len, len);
+    }
+    if (!s) {
+        // Rollback.
+        pos(off);
+        s_out = s;
+        return 0;
+    }
+    return _dec(val);
+}
+
+size_t RwSerializer::estUVarSize(uint64_t val) {
+    size_t len = 0;
+    while (val > 0) {
+        val >>= 8;
+        len++;
+    }
+    return 1 + len;
 }
 
 bool RwSerializer::available(size_t nbyte) {

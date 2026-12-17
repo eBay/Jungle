@@ -201,6 +201,7 @@ set(JUNGLE_CORE
     ${ROOT_SRC}/memtable.cc
     ${ROOT_SRC}/memtable_iterator.cc
     ${ROOT_SRC}/murmurhash3.cc
+    ${ROOT_SRC}/packed_btree_node.cc
     ${ROOT_SRC}/sampler.cc
     ${ROOT_SRC}/skiplist.cc
     ${ROOT_SRC}/table_append.cc
@@ -273,6 +274,7 @@ if(CODE_COVERAGE GREATER 0)
         custom_mani_verifier
         level_extension_test
         table_lookup_booster_test
+        packed_btree_node_test
         compression_test
         atomic_batch_test
         builder_test

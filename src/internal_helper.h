@@ -96,14 +96,19 @@ public:
     Status putSb(const SizedBuf& s_buf);
     Status putU64(uint64_t val);
     Status putU32(uint32_t val);
+    Status putU24(uint32_t val);
     Status putU16(uint16_t val);
     Status putU8(uint8_t val);
+    Status putUVar(uint64_t val);
     Status get(void* data, size_t size);
     Status getSb(SizedBuf& s_buf_out, bool clone = true);
     uint64_t getU64(Status& s_out = lastRwStatus);
     uint32_t getU32(Status& s_out = lastRwStatus);
+    uint32_t getU24(Status& s_out = lastRwStatus);
     uint16_t getU16(Status& s_out = lastRwStatus);
     uint8_t getU8(Status& s_out = lastRwStatus);
+    uint64_t getUVar(Status& s_out = lastRwStatus);
+    static size_t estUVarSize(uint64_t val);
     bool available(size_t nbyte);
 
 private:

@@ -44,6 +44,8 @@ unit_test(NAME thread_name_test SOURCES ${TEST_DIR}/unit/thread_name_test.cc)
 
 unit_test(NAME table_lookup_booster_test SOURCES ${TEST_DIR}/unit/table_lookup_booster_test.cc)
 
+unit_test(NAME packed_btree_node_test SOURCES ${TEST_DIR}/unit/packed_btree_node_test.cc)
+
 add_custom_target(unit_tests)
 add_dependencies(unit_tests
     fileops_test

@@ -1,0 +1,544 @@
+/************************************************************************
+Copyright 2017-present eBay Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+**************************************************************************/
+
+#include "test_common.h"
+
+#include "crc32.h"
+#include "internal_helper.h"
+#include "packed_btree_node.h"
+
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <stdio.h>
+
+using namespace jungle;
+
+namespace packed_btree_node_test {
+
+struct MetaValue {
+    std::string meta;
+    std::string value;
+};
+
+using Model = std::map<std::string, MetaValue>;
+
+static std::string make_key(size_t idx) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "key%08zu", idx);
+    return buf;
+}
+
+static std::string to_str(const SizedBuf& buf) {
+    if (!buf.size) return std::string();
+    return std::string((const char*)buf.data, buf.size);
+}
+
+static uint32_t get_flags(const SizedBuf& encoded) {
+    const uint8_t* ptr = (const uint8_t*)encoded.data;
+    return (ptr[9] << 16) | (ptr[10] << 8) | ptr[11];
+}
+
+static int verify_node(const PackedBtreeNode& node,
+                       const Model& model,
+                       size_t key_range)
+{
+    for (size_t ii = 0; ii < key_range; ++ii) {
+        std::string key = make_key(ii);
+        SizedBuf meta_out, value_out;
+        PackedBtreeStatus s = node.get(SizedBuf(key), &meta_out, &value_out);
+
+        auto entry = model.find(key);
+        if (entry == model.end()) {
+            CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
+            continue;
+        }
+        CHK_Z(s);
+        CHK_EQ(entry->second.meta, to_str(meta_out));
+        CHK_EQ(entry->second.value, to_str(value_out));
+    }
+    return 0;
+}
+
+int rw_serializer_uvar_test() {
+    std::vector<uint64_t> vals = {
+        0, 1, 0xff, 0x100, 0x123, 0xffff, 0x10000,
+        0x123456789abcULL, UINT64_MAX
+    };
+    std::vector<uint8_t> buf(vals.size() * 9, 0);
+    RwSerializer ww(buf.data(), buf.size());
+    for (uint64_t val: vals) {
+        size_t prev_pos = ww.pos();
+        CHK_Z(ww.putUVar(val));
+        CHK_EQ(RwSerializer::estUVarSize(val), ww.pos() - prev_pos);
+    }
+    size_t total = ww.pos();
+
+    // Same format as nukvcore's `putUVar()`.
+    CHK_EQ(0x00, (int)buf[0]);
+    CHK_EQ(0x01, (int)buf[1]);
+    CHK_EQ(0x01, (int)buf[2]);
+
+    RwSerializer rr(buf.data(), total);
+    for (uint64_t val: vals) {
+        Status s;
+        CHK_EQ(val, rr.getUVar(s));
+        CHK_Z(s);
+    }
+    CHK_EQ(total, rr.pos());
+
+    {   // Truncated data, position should not move.
+        RwSerializer tt(buf.data(), total - 1);
+        tt.pos(total - RwSerializer::estUVarSize(UINT64_MAX));
+        size_t prev_pos = tt.pos();
+        Status s;
+        CHK_EQ((uint64_t)0, tt.getUVar(s));
+        CHK_EQ(Status::READ_VIOLATION, s.getValue());
+        CHK_EQ(prev_pos, tt.pos());
+    }
+    {   // Invalid length.
+        uint8_t bad[16] = {9};
+        RwSerializer tt(bad, sizeof(bad));
+        Status s;
+        CHK_EQ((uint64_t)0, tt.getUVar(s));
+        CHK_EQ(Status::INVALID_RECORD, s.getValue());
+        CHK_EQ((size_t)0, tt.pos());
+    }
+    return 0;
+}
+
+int rw_serializer_u24_test() {
+    std::vector<uint32_t> vals = {0, 1, 0x123, 0xabcdef, 0xffffff};
+    std::vector<uint8_t> buf(vals.size() * 3, 0);
+    RwSerializer ww(buf.data(), buf.size());
+    for (uint32_t val: vals) {
+        CHK_Z(ww.putU24(val));
+    }
+    CHK_EQ(buf.size(), ww.pos());
+
+    // Big endian.
+    CHK_EQ(0xab, (int)buf[9]);
+    CHK_EQ(0xcd, (int)buf[10]);
+    CHK_EQ(0xef, (int)buf[11]);
+
+    RwSerializer rr(buf.data(), buf.size());
+    for (uint32_t val: vals) {
+        Status s;
+        CHK_EQ(val, rr.getU24(s));
+        CHK_Z(s);
+    }
+
+    {   // Truncated data.
+        RwSerializer tt(buf.data(), 2);
+        Status s;
+        CHK_EQ((uint32_t)0, tt.getU24(s));
+        CHK_EQ(Status::READ_VIOLATION, s.getValue());
+        CHK_EQ((size_t)0, tt.pos());
+    }
+    return 0;
+}
+
+int empty_node_test() {
+    PackedBtreeNode node;
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+    CHK_EQ(PackedBtreeNode::HEADER_SIZE, (size_t)encoded.size);
+
+    const uint8_t* ptr = (const uint8_t*)encoded.data;
+    CHK_Z(memcmp(ptr, "PACK", 4));
+    // Version, flags, and number of keys.
+    for (size_t ii = 8; ii < PackedBtreeNode::HEADER_SIZE; ++ii) {
+        CHK_EQ(0, (int)ptr[ii]);
+    }
+
+    PackedBtreeNode node2;
+    CHK_Z(node2.decode(encoded));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node2.get(SizedBuf("a"), nullptr, nullptr).getValue());
+    return 0;
+}
+
+int encoded_format_test() {
+    PackedBtreeNode node;
+    std::string value_0x123(0x123, 'v');
+    CHK_Z(node.insert(SizedBuf("b"), SizedBuf(), SizedBuf()));
+    CHK_Z(node.insert(SizedBuf("a"), SizedBuf("m"), SizedBuf("v")));
+    CHK_Z(node.insert(SizedBuf("c"), SizedBuf(), SizedBuf(value_0x123)));
+
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+
+    std::vector<uint8_t> expected = {
+        'P', 'A', 'C', 'K',
+        0, 0, 0, 0,             // CRC, filled below.
+        0,                      // Version.
+        0, 0, 0,                // Flags.
+        0, 3,                   // Number of keys.
+        0, 20, 0, 29, 0, 35,    // Key offsets.
+        // "a": key len 1, meta len 1, value len 1.
+        0, 1, 0, 1, 0x01, 0x01, 'a', 'm', 'v',
+        // "b": key len 1, meta len 0, empty value.
+        0, 1, 0, 0, 0x00, 'b',
+        // "c": key len 1, meta len 0, value len 0x123.
+        0, 1, 0, 0, 0x02, 0x01, 0x23, 'c',
+    };
+    expected.insert(expected.end(), value_0x123.begin(), value_0x123.end());
+
+    uint32_t crc = crc32_8(expected.data() + 8, expected.size() - 8, 0);
+    expected[4] = (crc >> 24) & 0xff;
+    expected[5] = (crc >> 16) & 0xff;
+    expected[6] = (crc >>  8) & 0xff;
+    expected[7] = (crc      ) & 0xff;
+
+    CHK_EQ(expected.size(), (size_t)encoded.size);
+    CHK_Z(memcmp(expected.data(), encoded.data, expected.size()));
+    return 0;
+}
+
+int basic_ops_test() {
+    PackedBtreeNode node;
+    SizedBuf meta_out, value_out;
+
+    // Dirty map only.
+    CHK_Z(node.insert(SizedBuf("k1"), SizedBuf("m1"), SizedBuf("v1")));
+    CHK_Z(node.insert(SizedBuf("k2"), SizedBuf("m2"), SizedBuf("v2")));
+    CHK_EQ(PackedBtreeStatus::KEY_ALREADY_EXISTS,
+           node.insert(SizedBuf("k1"), SizedBuf(), SizedBuf()).getValue());
+    CHK_Z(node.get(SizedBuf("k1"), &meta_out, &value_out));
+    CHK_EQ(std::string("m1"), to_str(meta_out));
+    CHK_EQ(std::string("v1"), to_str(value_out));
+
+    SizedBuf new_meta("M2");
+    CHK_Z(node.update(SizedBuf("k2"), &new_meta, nullptr));
+    CHK_Z(node.get(SizedBuf("k2"), &meta_out, &value_out));
+    CHK_EQ(std::string("M2"), to_str(meta_out));
+    CHK_EQ(std::string("v2"), to_str(value_out));
+
+    CHK_Z(node.remove(SizedBuf("k1")));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node.get(SizedBuf("k1"), nullptr, nullptr).getValue());
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node.remove(SizedBuf("k1")).getValue());
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node.update(SizedBuf("k1"), &new_meta, nullptr).getValue());
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS,
+           node.update(SizedBuf("k2"), nullptr, nullptr).getValue());
+
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+
+    // Binary only.
+    PackedBtreeNode node2;
+    CHK_Z(node2.decode(encoded));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node2.get(SizedBuf("k1"), nullptr, nullptr).getValue());
+    CHK_Z(node2.get(SizedBuf("k2"), &meta_out, &value_out));
+    CHK_EQ(std::string("M2"), to_str(meta_out));
+    CHK_EQ(std::string("v2"), to_str(value_out));
+
+    // Update the value only of a key in the binary.
+    SizedBuf new_value("V2");
+    CHK_Z(node2.update(SizedBuf("k2"), nullptr, &new_value));
+    CHK_Z(node2.get(SizedBuf("k2"), &meta_out, &value_out));
+    CHK_EQ(std::string("M2"), to_str(meta_out));
+    CHK_EQ(std::string("V2"), to_str(value_out));
+
+    // Remove a key in the binary, and then insert it again.
+    CHK_Z(node2.remove(SizedBuf("k2")));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node2.get(SizedBuf("k2"), nullptr, nullptr).getValue());
+    CHK_Z(node2.insert(SizedBuf("k2"), SizedBuf(), SizedBuf()));
+    CHK_Z(node2.get(SizedBuf("k2"), &meta_out, &value_out));
+    CHK_EQ((uint32_t)0, meta_out.size);
+    CHK_EQ((uint32_t)0, value_out.size);
+
+    // Empty key is also a valid key.
+    CHK_Z(node2.insert(SizedBuf(), SizedBuf("m0"), SizedBuf()));
+
+    CHK_Z(node2.encode(encoded));
+    PackedBtreeNode node3;
+    CHK_Z(node3.decode(encoded));
+    CHK_Z(node3.get(SizedBuf(), &meta_out, nullptr));
+    CHK_EQ(std::string("m0"), to_str(meta_out));
+    CHK_Z(node3.get(SizedBuf("k2"), &meta_out, &value_out));
+    CHK_EQ((uint32_t)0, meta_out.size);
+    CHK_EQ((uint32_t)0, value_out.size);
+
+    // Re-decode its own binary.
+    CHK_Z(node3.decode(encoded));
+    CHK_Z(node3.get(SizedBuf("k2"), nullptr, nullptr));
+    return 0;
+}
+
+int random_ops_test() {
+    const size_t KEY_RANGE = 1000;
+    const size_t NUM_OPS = 20000;
+    const size_t ENCODE_INTERVAL = 500;
+
+    PackedBtreeNode node;
+    Model model;
+    std::mt19937 rng(1234);
+
+    for (size_t ii = 0; ii < NUM_OPS; ++ii) {
+        std::string key = make_key(rng() % KEY_RANGE);
+        bool exists = (model.find(key) != model.end());
+        // Keep the encoded size under the node size limit.
+        std::string meta = (rng() % 2) ? std::string(rng() % 8, 'm') : "";
+        std::string value = (rng() % 4) ? "" : std::to_string(rng());
+
+        switch (rng() % 4) {
+        case 0: {
+            PackedBtreeStatus s =
+                node.insert(SizedBuf(key), SizedBuf(meta), SizedBuf(value));
+            if (exists) {
+                CHK_EQ(PackedBtreeStatus::KEY_ALREADY_EXISTS, s.getValue());
+            } else {
+                CHK_Z(s);
+                model[key] = MetaValue{meta, value};
+            }
+            break;
+        }
+        case 1: {
+            SizedBuf meta_buf(meta), value_buf(value);
+            bool upd_meta = rng() % 2;
+            bool upd_value = !upd_meta || (rng() % 2);
+            PackedBtreeStatus s = node.update(SizedBuf(key),
+                                              upd_meta ? &meta_buf : nullptr,
+                                              upd_value ? &value_buf : nullptr);
+            if (!exists) {
+                CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
+            } else {
+                CHK_Z(s);
+                if (upd_meta) model[key].meta = meta;
+                if (upd_value) model[key].value = value;
+            }
+            break;
+        }
+        case 2: {
+            PackedBtreeStatus s = node.remove(SizedBuf(key));
+            if (!exists) {
+                CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
+            } else {
+                CHK_Z(s);
+                model.erase(key);
+            }
+            break;
+        }
+        default: {
+            SizedBuf meta_out, value_out;
+            PackedBtreeStatus s =
+                node.get(SizedBuf(key), &meta_out, &value_out);
+            if (!exists) {
+                CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
+            } else {
+                CHK_Z(s);
+                CHK_EQ(model[key].meta, to_str(meta_out));
+                CHK_EQ(model[key].value, to_str(value_out));
+            }
+            break;
+        }
+        }
+
+        if ((ii + 1) % ENCODE_INTERVAL == 0) {
+            CHK_Z(verify_node(node, model, KEY_RANGE));
+
+            SizedBuf encoded;
+            CHK_Z(node.encode(encoded));
+            CHK_Z(verify_node(node, model, KEY_RANGE));
+
+            // Continue with a freshly decoded node.
+            std::string copied = to_str(encoded);
+            PackedBtreeNode decoded;
+            CHK_Z(decoded.decode(SizedBuf(copied)));
+            CHK_Z(verify_node(decoded, model, KEY_RANGE));
+            CHK_Z(node.decode(SizedBuf(copied)));
+        }
+    }
+    return 0;
+}
+
+int corruption_test() {
+    PackedBtreeNode node;
+    for (size_t ii = 0; ii < 10; ++ii) {
+        std::string key = make_key(ii);
+        CHK_Z(node.insert(SizedBuf(key), SizedBuf("meta"), SizedBuf("value")));
+    }
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+    const std::string original = to_str(encoded);
+
+    PackedBtreeNode node2;
+    {   // Wrong magic.
+        std::string bin = original;
+        bin[0] = 'X';
+        CHK_EQ(PackedBtreeStatus::INVALID_MAGIC,
+               node2.decode(SizedBuf(bin)).getValue());
+    }
+    {   // Any flipped byte after the magic should be caught by CRC.
+        for (size_t ii = 4; ii < original.size(); ++ii) {
+            std::string bin = original;
+            bin[ii] ^= 0x01;
+            CHK_EQ(PackedBtreeStatus::CHECKSUM_ERROR,
+                   node2.decode(SizedBuf(bin)).getValue());
+        }
+    }
+    {   // Truncated.
+        std::string bin = original.substr(0, original.size() - 1);
+        CHK_EQ(PackedBtreeStatus::CHECKSUM_ERROR,
+               node2.decode(SizedBuf(bin)).getValue());
+        bin = original.substr(0, PackedBtreeNode::HEADER_SIZE - 1);
+        CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
+               node2.decode(SizedBuf(bin)).getValue());
+    }
+
+    auto fix_crc = [](std::string& bin) {
+        uint32_t crc = crc32_8(bin.data() + 8, bin.size() - 8, 0);
+        bin[4] = (crc >> 24) & 0xff;
+        bin[5] = (crc >> 16) & 0xff;
+        bin[6] = (crc >>  8) & 0xff;
+        bin[7] = (crc      ) & 0xff;
+    };
+    {   // Unknown version with valid CRC.
+        std::string bin = original;
+        bin[8] = 1;
+        fix_crc(bin);
+        CHK_EQ(PackedBtreeStatus::UNSUPPORTED_VERSION,
+               node2.decode(SizedBuf(bin)).getValue());
+    }
+    {   // Too many keys with valid CRC.
+        std::string bin = original;
+        bin[12] = (char)0xff;
+        fix_crc(bin);
+        CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
+               node2.decode(SizedBuf(bin)).getValue());
+    }
+
+    // Failed decodes should not affect the node.
+    CHK_Z(node2.decode(SizedBuf(original)));
+    CHK_Z(node2.get(SizedBuf(make_key(0)), nullptr, nullptr));
+    std::string bin = original;
+    bin[0] = 'X';
+    CHK_EQ(PackedBtreeStatus::INVALID_MAGIC,
+           node2.decode(SizedBuf(bin)).getValue());
+    CHK_Z(node2.get(SizedBuf(make_key(0)), nullptr, nullptr));
+    return 0;
+}
+
+int node_size_limit_test() {
+    PackedBtreeNode node;
+    std::string big_key(PackedBtreeNode::MAX_KEY_SIZE + 1, 'k');
+    std::string big_meta(PackedBtreeNode::MAX_META_SIZE + 1, 'm');
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS,
+           node.insert(SizedBuf(big_key), SizedBuf(), SizedBuf()).getValue());
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS,
+           node.insert(SizedBuf("k"), SizedBuf(big_meta), SizedBuf()).getValue());
+
+    // A single entry that exactly fills the small node:
+    //   header 14 + offset 2 + lengths 4 + uvar 3 + key 1.
+    size_t value_len = PackedBtreeNode::MAX_SMALL_NODE_SIZE - 24;
+    std::string value(value_len, 'v');
+    CHK_Z(node.insert(SizedBuf("k"), SizedBuf(), SizedBuf(value)));
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+    CHK_EQ(PackedBtreeNode::MAX_SMALL_NODE_SIZE, (size_t)encoded.size);
+    CHK_Z(get_flags(encoded));
+
+    PackedBtreeNode node2;
+    CHK_Z(node2.decode(encoded));
+    SizedBuf value_out;
+    CHK_Z(node2.get(SizedBuf("k"), nullptr, &value_out));
+    CHK_EQ(value, to_str(value_out));
+
+    // One more entry does not fit in the small node,
+    // so it should become a large node with 4-byte key offsets.
+    CHK_Z(node2.insert(SizedBuf(), SizedBuf("m"), SizedBuf()));
+    CHK_Z(node2.encode(encoded));
+    // Header 14 + offsets 4 * 2 + entries (65536 - 16) + (4 + 1 + 1).
+    CHK_EQ(PackedBtreeNode::MAX_SMALL_NODE_SIZE + 12, (size_t)encoded.size);
+    CHK_EQ(PackedBtreeNode::FLAG_LARGE_NODE, get_flags(encoded));
+    const uint8_t* ptr = (const uint8_t*)encoded.data;
+    // The first key offset is right after the 4-byte key offsets.
+    CHK_EQ(0, (int)ptr[14]);
+    CHK_EQ(0, (int)ptr[15]);
+    CHK_EQ(0, (int)ptr[16]);
+    CHK_EQ(22, (int)ptr[17]);
+
+    PackedBtreeNode node3;
+    CHK_Z(node3.decode(encoded));
+    SizedBuf meta_out;
+    CHK_Z(node3.get(SizedBuf(), &meta_out, nullptr));
+    CHK_EQ(std::string("m"), to_str(meta_out));
+    CHK_Z(node3.get(SizedBuf("k"), nullptr, &value_out));
+    CHK_EQ(value, to_str(value_out));
+
+    // Shrinking back to the small node.
+    CHK_Z(node3.remove(SizedBuf()));
+    CHK_Z(node3.encode(encoded));
+    CHK_EQ(PackedBtreeNode::MAX_SMALL_NODE_SIZE, (size_t)encoded.size);
+    CHK_Z(get_flags(encoded));
+    CHK_Z(node3.get(SizedBuf("k"), nullptr, &value_out));
+    CHK_EQ(value, to_str(value_out));
+    return 0;
+}
+
+int max_num_keys_test() {
+    PackedBtreeNode node;
+    for (size_t ii = 0; ii < PackedBtreeNode::MAX_NUM_KEYS; ++ii) {
+        std::string key = make_key(ii);
+        CHK_Z(node.insert(SizedBuf(key), SizedBuf(), SizedBuf()));
+    }
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+    CHK_EQ(PackedBtreeNode::FLAG_LARGE_NODE, get_flags(encoded));
+
+    PackedBtreeNode node2;
+    CHK_Z(node2.decode(encoded));
+    for (size_t ii = 0; ii < PackedBtreeNode::MAX_NUM_KEYS; ++ii) {
+        std::string key = make_key(ii);
+        CHK_Z(node2.get(SizedBuf(key), nullptr, nullptr));
+    }
+
+    // One more key exceeds the limit, and the node should stay the same.
+    std::string key = make_key(PackedBtreeNode::MAX_NUM_KEYS);
+    CHK_Z(node2.insert(SizedBuf(key), SizedBuf(), SizedBuf()));
+    CHK_EQ(PackedBtreeStatus::NODE_SIZE_EXCEEDED,
+           node2.encode(encoded).getValue());
+    CHK_Z(node2.get(SizedBuf(key), nullptr, nullptr));
+    CHK_Z(node2.remove(SizedBuf(key)));
+    CHK_Z(node2.encode(encoded));
+    return 0;
+}
+
+} // namespace packed_btree_node_test
+using namespace packed_btree_node_test;
+
+int main(int argc, char** argv) {
+    TestSuite ts(argc, argv);
+
+    ts.doTest("rw serializer uvar test", rw_serializer_uvar_test);
+    ts.doTest("rw serializer u24 test", rw_serializer_u24_test);
+    ts.doTest("empty node test", empty_node_test);
+    ts.doTest("encoded format test", encoded_format_test);
+    ts.doTest("basic ops test", basic_ops_test);
+    ts.doTest("random ops test", random_ops_test);
+    ts.doTest("corruption test", corruption_test);
+    ts.doTest("node size limit test", node_size_limit_test);
+    ts.doTest("max num keys test", max_num_keys_test);
+
+    return 0;
+}
