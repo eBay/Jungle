@@ -472,6 +472,15 @@ Status TableMgr::mergeLevel(const CompactOptions& options,
         throw Status(Status::COMPACTION_CANCELLED);
     }
 
+    // WARNING:
+    //   A new table may have been inserted between them (by the compaction
+    //   from the upper level) before we lock them. Merging the victim into
+    //   `target_table` in such a case will make the victim's records
+    //   invisible, as they belong to the range of the new table.
+    if (!isPrevTable(level, target_table, local_victim)) {
+        throw Status(Status::COMPACTION_CANCELLED);
+    }
+
     // Read all records from the victim table.
     itr = new TableFile::Iterator();
     TC( itr->init(nullptr, local_victim->file, empty_key, empty_key) );
@@ -632,6 +641,13 @@ Status TableMgr::fixTable(const CompactOptions& options,
     //   purged) before we lock them. In such a case, the back pointer of
     //   their files does not point to them.
     if (isAnyTableRemoved({local_victim, target_table})) {
+        throw Status(Status::COMPACTION_CANCELLED);
+    }
+
+    // WARNING:
+    //   Ditto (see `mergeLevel()`). Records should be moved from the table
+    //   right before the victim.
+    if (!isPrevTable(level, target_table, local_victim)) {
         throw Status(Status::COMPACTION_CANCELLED);
     }
 

@@ -301,6 +301,18 @@ public:
      */
     bool isAnyTableRemoved(const std::list<TableInfo*>& tables);
 
+    /**
+     * Check if `prev_table` is still the table right before `table`
+     * (in `minKey` order) at the given level.
+     *
+     * WARNING:
+     *   Should be called after grabbing the table locks of both tables.
+     *   Since a new table can be inserted between them only by a
+     *   compaction holding the lock of `prev_table`, they stay adjacent
+     *   until the locks are released once this returns `true`.
+     */
+    bool isPrevTable(size_t level, TableInfo* prev_table, TableInfo* table);
+
     bool isCompactionAllowed() const {
         return allowCompaction || tableAdjInProgress;
     }
