@@ -100,6 +100,45 @@ static int verify_node(const PackedBtreeNode& node,
         CHK_EQ(entry->second.meta, to_str(meta_out));
         CHK_EQ(entry->second.value, to_str(value_out));
     }
+
+    // `getFloor()` of each key, and a key slightly bigger than it.
+    for (const std::string& key: keys) {
+        for (const std::string& probe: {key, key + '\x01'}) {
+            std::string key_out;
+            uint64_t seq_num_out = 0;
+            SizedBuf meta_out, value_out;
+            PackedBtreeStatus s = node.getFloor(SizedBuf(probe), &key_out,
+                                                &seq_num_out, &meta_out,
+                                                &value_out);
+
+            auto entry = model.upper_bound(probe);
+            if (entry == model.begin()) {
+                CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
+                continue;
+            }
+            entry--;
+            CHK_Z(s);
+            CHK_EQ(entry->first, key_out);
+            CHK_EQ(entry->second.seqNum, seq_num_out);
+            CHK_EQ(entry->second.meta, to_str(meta_out));
+            CHK_EQ(entry->second.value, to_str(value_out));
+        }
+    }
+
+    std::string key_out;
+    uint64_t seq_num_out = 0;
+    SizedBuf meta_out, value_out;
+    PackedBtreeStatus s =
+        node.getFirst(&key_out, &seq_num_out, &meta_out, &value_out);
+    if (model.empty()) {
+        CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
+    } else {
+        CHK_Z(s);
+        CHK_EQ(model.begin()->first, key_out);
+        CHK_EQ(model.begin()->second.seqNum, seq_num_out);
+        CHK_EQ(model.begin()->second.meta, to_str(meta_out));
+        CHK_EQ(model.begin()->second.value, to_str(value_out));
+    }
     return 0;
 }
 
@@ -416,11 +455,18 @@ static int do_random_ops(const std::vector<std::string>& keys,
         }
         }
 
+        CHK_EQ(model.size(), node.getNumKeys());
+
         if ((ii + 1) % encode_interval == 0) {
             CHK_Z(verify_node(node, model, keys));
 
+            // Not underestimated, except for a single key whose
+            // common prefix length takes one more byte.
+            size_t estimated = node.getEstimatedSize();
             SizedBuf encoded;
             CHK_Z(node.encode(encoded));
+            CHK_GTEQ(estimated + 1, (size_t)encoded.size);
+            CHK_EQ((size_t)encoded.size, node.getEstimatedSize());
             CHK_Z(verify_node(node, model, keys));
 
             std::string expected_prefix;
@@ -458,6 +504,249 @@ int random_ops_short_keys_test() {
         keys.push_back(keys[ii] + "b");
     }
     return do_random_ops(keys, 20000, 7);
+}
+
+int floor_first_test() {
+    PackedBtreeNode node;
+    std::string key_out;
+    uint64_t seq_num_out = 0;
+    SizedBuf value_out;
+
+    // Empty node.
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node.getFloor(SizedBuf("k"), &key_out, nullptr, nullptr, nullptr)
+               .getValue());
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node.getFirst(&key_out, nullptr, nullptr, nullptr).getValue());
+
+    // "kb", "kd", "kf" in the binary.
+    CHK_Z(node.insert(SizedBuf("kb"), 1, SizedBuf(), SizedBuf("vb")));
+    CHK_Z(node.insert(SizedBuf("kd"), 2, SizedBuf(), SizedBuf("vd")));
+    CHK_Z(node.insert(SizedBuf("kf"), 3, SizedBuf(), SizedBuf("vf")));
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node.getFloor(SizedBuf("ka"), &key_out, nullptr, nullptr, nullptr)
+               .getValue());
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node.getFloor(SizedBuf("k"), &key_out, nullptr, nullptr, nullptr)
+               .getValue());
+    CHK_Z(node.getFloor(SizedBuf("kb"), &key_out, &seq_num_out,
+                        nullptr, &value_out));
+    CHK_EQ(std::string("kb"), key_out);
+    CHK_EQ((uint64_t)1, seq_num_out);
+    CHK_EQ(std::string("vb"), to_str(value_out));
+    CHK_Z(node.getFloor(SizedBuf("ke"), &key_out, nullptr, nullptr, nullptr));
+    CHK_EQ(std::string("kd"), key_out);
+    CHK_Z(node.getFloor(SizedBuf("z"), &key_out, nullptr, nullptr, nullptr));
+    CHK_EQ(std::string("kf"), key_out);
+    CHK_Z(node.getFirst(&key_out, nullptr, nullptr, nullptr));
+    CHK_EQ(std::string("kb"), key_out);
+
+    // Tombstones in the binary are skipped.
+    CHK_Z(node.remove(SizedBuf("kd")));
+    CHK_Z(node.remove(SizedBuf("kb")));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node.getFloor(SizedBuf("ke"), &key_out, nullptr, nullptr, nullptr)
+               .getValue());
+    CHK_Z(node.getFloor(SizedBuf("kz"), &key_out, nullptr, nullptr, nullptr));
+    CHK_EQ(std::string("kf"), key_out);
+    CHK_Z(node.getFirst(&key_out, nullptr, nullptr, nullptr));
+    CHK_EQ(std::string("kf"), key_out);
+
+    // Keys in the dirty map, between and around the ones in the binary.
+    CHK_Z(node.insert(SizedBuf("kc"), 4, SizedBuf(), SizedBuf("vc")));
+    CHK_Z(node.insert(SizedBuf("a"), 5, SizedBuf(), SizedBuf("va")));
+    CHK_Z(node.getFloor(SizedBuf("ke"), &key_out, &seq_num_out,
+                        nullptr, &value_out));
+    CHK_EQ(std::string("kc"), key_out);
+    CHK_EQ((uint64_t)4, seq_num_out);
+    CHK_EQ(std::string("vc"), to_str(value_out));
+    CHK_Z(node.getFirst(&key_out, nullptr, nullptr, nullptr));
+    CHK_EQ(std::string("a"), key_out);
+
+    // Updated key: the one in the dirty map wins.
+    SizedBuf new_value("vf2");
+    CHK_Z(node.update(SizedBuf("kf"), 6, nullptr, &new_value));
+    CHK_Z(node.getFloor(SizedBuf("kz"), &key_out, &seq_num_out,
+                        nullptr, &value_out));
+    CHK_EQ(std::string("kf"), key_out);
+    CHK_EQ((uint64_t)6, seq_num_out);
+    CHK_EQ(std::string("vf2"), to_str(value_out));
+
+    // Empty key is the smallest key.
+    CHK_Z(node.insert(SizedBuf(), 7, SizedBuf(), SizedBuf()));
+    CHK_Z(node.getFirst(&key_out, &seq_num_out, nullptr, nullptr));
+    CHK_EQ(std::string(), key_out);
+    CHK_EQ((uint64_t)7, seq_num_out);
+    CHK_Z(node.getFloor(SizedBuf("0"), &key_out, nullptr, nullptr, nullptr));
+    CHK_EQ(std::string(), key_out);
+    return 0;
+}
+
+int estimated_size_test() {
+    PackedBtreeNode node;
+    CHK_EQ(PackedBtreeNode::HEADER_SIZE + 1, node.getEstimatedSize());
+    CHK_Z(node.getNumKeys());
+
+    // The smallest and biggest keys are never removed, so that the common
+    // prefix is always empty, and the estimation should be exact.
+    CHK_Z(node.insert(SizedBuf(""), 0, SizedBuf(), SizedBuf()));
+    CHK_Z(node.insert(SizedBuf("\xff"), 0, SizedBuf(), SizedBuf()));
+
+    Model model;
+    std::mt19937 rng(4321);
+    size_t num_small = 0, num_large = 0;
+    for (size_t ii = 0; ii < 20000; ++ii) {
+        std::string key = make_key(rng() % 100);
+        bool exists = (model.find(key) != model.end());
+        std::string meta(rng() % 4, 'm');
+        std::string value(rng() % 3000, 'v');
+        uint64_t seq_num = (((uint64_t)rng() << 32) | rng()) >> (rng() % 64);
+
+        switch (rng() % 3) {
+        case 0:
+            if (exists) break;
+            CHK_Z(node.insert(SizedBuf(key), seq_num,
+                              SizedBuf(meta), SizedBuf(value)));
+            model[key] = MetaValue{seq_num, meta, value};
+            break;
+        case 1: {
+            if (!exists) break;
+            SizedBuf meta_buf(meta), value_buf(value);
+            bool upd_meta = rng() % 2;
+            bool upd_value = rng() % 2;
+            CHK_Z(node.update(SizedBuf(key), seq_num,
+                              upd_meta ? &meta_buf : nullptr,
+                              upd_value ? &value_buf : nullptr));
+            break;
+        }
+        default:
+            if (!exists) break;
+            CHK_Z(node.remove(SizedBuf(key)));
+            model.erase(key);
+            break;
+        }
+        CHK_EQ(model.size() + 2, node.getNumKeys());
+
+        if ((ii + 1) % 7 == 0) {
+            size_t estimated = node.getEstimatedSize();
+            SizedBuf encoded;
+            CHK_Z(node.encode(encoded));
+            CHK_EQ((size_t)encoded.size, estimated);
+            if (encoded.size > PackedBtreeNode::MAX_SMALL_NODE_SIZE) {
+                num_large++;
+            } else {
+                num_small++;
+            }
+        }
+    }
+    // Crosses `MAX_SMALL_NODE_SIZE` from time to time.
+    CHK_GT(num_small, (size_t)0);
+    CHK_GT(num_large, (size_t)0);
+    return 0;
+}
+
+int split_test() {
+    PackedBtreeNode node;
+    PackedBtreeNode right;
+    std::string middle_key;
+
+    // Less than 2 keys.
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS,
+           node.split(right, middle_key).getValue());
+    CHK_Z(node.insert(SizedBuf(make_key(0)), 0, SizedBuf(), SizedBuf()));
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS,
+           node.split(right, middle_key).getValue());
+
+    // Non-empty `right`.
+    CHK_Z(node.insert(SizedBuf(make_key(1)), 1, SizedBuf(), SizedBuf()));
+    CHK_Z(right.insert(SizedBuf("x"), 0, SizedBuf(), SizedBuf()));
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS,
+           node.split(right, middle_key).getValue());
+    CHK_EQ((size_t)2, node.getNumKeys());
+
+    PackedBtreeNode right2;
+    CHK_Z(node.split(right2, middle_key));
+    CHK_EQ(make_key(1), middle_key);
+    CHK_EQ((size_t)1, node.getNumKeys());
+    CHK_EQ((size_t)1, right2.getNumKeys());
+    CHK_Z(node.get(SizedBuf(make_key(0)), nullptr, nullptr, nullptr));
+    CHK_Z(right2.get(SizedBuf(make_key(1)), nullptr, nullptr, nullptr));
+    return 0;
+}
+
+int random_split_test() {
+    std::mt19937 rng(5678);
+    for (size_t round = 0; round < 200; ++round) {
+        // Mix of keys in the binary and the dirty map,
+        // including updated and removed ones.
+        PackedBtreeNode node;
+        CHK_Z(node.setHeight(1 + rng() % 3));
+        Model model;
+        for (size_t ii = 0; ii < 2 + rng() % 50; ++ii) {
+            std::string key = make_key(rng() % 100);
+            if (model.count(key)) continue;
+            MetaValue mv{rng(), std::string(rng() % 4, 'm'),
+                         std::to_string(rng())};
+            CHK_Z(node.insert(SizedBuf(key), mv.seqNum,
+                              SizedBuf(mv.meta), SizedBuf(mv.value)));
+            model[key] = mv;
+        }
+        SizedBuf encoded;
+        CHK_Z(node.encode(encoded));
+        for (size_t ii = 0; ii < rng() % 30; ++ii) {
+            std::string key = make_key(rng() % 100);
+            auto entry = model.find(key);
+            if (entry == model.end()) {
+                MetaValue mv{rng(), "", std::to_string(rng())};
+                CHK_Z(node.insert(SizedBuf(key), mv.seqNum,
+                                  SizedBuf(mv.meta), SizedBuf(mv.value)));
+                model[key] = mv;
+            } else if (rng() % 2 && model.size() > 2) {
+                CHK_Z(node.remove(SizedBuf(key)));
+                model.erase(entry);
+            } else {
+                entry->second.seqNum = rng();
+                SizedBuf value("updated");
+                entry->second.value = "updated";
+                CHK_Z(node.update(SizedBuf(key), entry->second.seqNum,
+                                  nullptr, &value));
+            }
+        }
+        if (model.size() < 2) continue;
+
+        // Expected halves.
+        Model left_model, right_model;
+        size_t mid = model.size() / 2;
+        size_t idx = 0;
+        for (auto& entry: model) {
+            ((idx++ < mid) ? left_model : right_model).insert(entry);
+        }
+        std::vector<std::string> keys;
+        for (size_t ii = 0; ii < 100; ++ii) keys.push_back(make_key(ii));
+
+        PackedBtreeNode right;
+        std::string middle_key;
+        CHK_Z(node.split(right, middle_key));
+        CHK_EQ(right_model.begin()->first, middle_key);
+        CHK_EQ(node.getHeight(), right.getHeight());
+        CHK_EQ(left_model.size(), node.getNumKeys());
+        CHK_EQ(right_model.size(), right.getNumKeys());
+        CHK_Z(verify_node(node, left_model, keys));
+        CHK_Z(verify_node(right, right_model, keys));
+
+        // Estimation is still not underestimated.
+        for (auto* nn: {&node, &right}) {
+            size_t estimated = nn->getEstimatedSize();
+            CHK_Z(nn->encode(encoded));
+            CHK_GTEQ(estimated + 1, (size_t)encoded.size);
+        }
+        CHK_Z(verify_node(node, left_model, keys));
+        CHK_Z(verify_node(right, right_model, keys));
+    }
+    return 0;
 }
 
 int common_prefix_test() {
@@ -833,6 +1122,10 @@ int main(int argc, char** argv) {
     ts.doTest("basic ops test", basic_ops_test);
     ts.doTest("random ops test", random_ops_test);
     ts.doTest("random ops short keys test", random_ops_short_keys_test);
+    ts.doTest("floor first test", floor_first_test);
+    ts.doTest("estimated size test", estimated_size_test);
+    ts.doTest("split test", split_test);
+    ts.doTest("random split test", random_split_test);
     ts.doTest("common prefix test", common_prefix_test);
     ts.doTest("corruption test", corruption_test);
     ts.doTest("bigger buffer test", bigger_buffer_test);

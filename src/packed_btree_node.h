@@ -160,13 +160,77 @@ public:
                           SizedBuf* meta_out,
                           SizedBuf* value_out) const;
 
+    /**
+     * Find the largest key that is equal to or smaller than the given key.
+     * Returns `KEY_NOT_FOUND` if there is no such key.
+     *
+     * Returned meta and value refer to the memory owned by this node,
+     * valid until the next non-const call.
+     *
+     * @param[out] key_out Copy of the found key. Can be `nullptr`.
+     * @param[out] seq_num_out Can be `nullptr`.
+     * @param[out] meta_out Can be `nullptr`.
+     * @param[out] value_out Can be `nullptr`.
+     */
+    PackedBtreeStatus getFloor(const SizedBuf& key,
+                               std::string* key_out,
+                               uint64_t* seq_num_out,
+                               SizedBuf* meta_out,
+                               SizedBuf* value_out) const;
+
+    /**
+     * Find the smallest key in this node.
+     * Returns `KEY_NOT_FOUND` if the node is empty.
+     *
+     * Outputs are the same as `getFloor()`.
+     */
+    PackedBtreeStatus getFirst(std::string* key_out,
+                               uint64_t* seq_num_out,
+                               SizedBuf* meta_out,
+                               SizedBuf* value_out) const;
+
+    /**
+     * Number of keys in this node, including the dirty map.
+     */
+    size_t getNumKeys() const {
+        return numBinaryKeys - numReplacedKeys + numDirtyLiveKeys;
+    }
+
+    /**
+     * Estimated size of this node when it is encoded, including the dirty
+     * map, without encoding it.
+     *
+     * The common prefix is assumed to be the common prefix of the binary
+     * and all keys inserted or updated after that, so it is exact if the
+     * common prefix of the merged keys does not get longer (e.g., by
+     * removing the first or last key). Otherwise, it is overestimated.
+     */
+    size_t getEstimatedSize() const;
+
+    /**
+     * Move the latter half of the keys to `right_out`: the middle key,
+     * which is the key at index `getNumKeys() / 2`, and all keys bigger
+     * than that. `right_out` gets the same height.
+     *
+     * Returns `INVALID_PARAMETERS` if this node has less than 2 keys,
+     * or `right_out` is not empty.
+     *
+     * @param[out] right_out Node to get the latter half.
+     * @param[out] middle_key_out The smallest key of `right_out`.
+     */
+    PackedBtreeStatus split(PackedBtreeNode& right_out,
+                            std::string& middle_key_out);
+
 private:
     struct DirtyEntry {
-        DirtyEntry() : removed(false), seqNum(0) {}
+        DirtyEntry() : removed(false), seqNum(0), binarySize(0) {}
         bool removed;
         uint64_t seqNum;
         std::string meta;
         std::string value;
+        // Size of the tuple of the same key in `binary`,
+        // 0 if not exists in `binary`.
+        size_t binarySize;
     };
 
     // Refers to the memory of either `binary` or `dirtyMap`.
@@ -182,11 +246,38 @@ private:
         SizedBuf value;
     };
 
+    static void readDirtyEntry(const std::string& key,
+                               const DirtyEntry& entry,
+                               EntryView& out);
+
     void readBinaryEntry(size_t idx, EntryView& out) const;
+
+    bool isTombstone(const std::string& key) const;
 
     bool findInBinary(const SizedBuf& key, EntryView& out) const;
 
     bool findLive(const SizedBuf& key, EntryView& out) const;
+
+    bool findLiveFloor(const SizedBuf& key,
+                       std::string& key_out,
+                       EntryView& out) const;
+
+    bool findLiveFirst(std::string& key_out, EntryView& out) const;
+
+    static void exportEntry(const EntryView& entry,
+                            uint64_t* seq_num_out,
+                            SizedBuf* meta_out,
+                            SizedBuf* value_out);
+
+    void mergeEntries(std::vector<EntryView>& merged_out) const;
+
+    void resetDirtyStats();
+
+    void addDirtyStats(const std::string& key, const DirtyEntry& entry);
+
+    void removeDirtyStats(const std::string& key, const DirtyEntry& entry);
+
+    void shrinkEstPrefix(const SizedBuf& key);
 
     // Last encoded or decoded binary.
     std::vector<uint8_t> binary;
@@ -209,6 +300,21 @@ private:
     // Keys modified after the last encode or decode.
     // Removed keys that exist in `binary` are kept as tombstones.
     std::map<std::string, DirtyEntry, std::less<>> dirtyMap;
+
+    // Statistics of `dirtyMap` for `getNumKeys()` and `getEstimatedSize()`.
+    // Number of entries whose key exists in `binary`.
+    size_t numReplacedKeys;
+    // Sum of `binarySize` of them.
+    size_t replacedBinarySize;
+    // Number of entries that are not tombstones.
+    size_t numDirtyLiveKeys;
+    // Sum of the tuple sizes of them, with the full key.
+    size_t dirtyLiveSize;
+
+    // Common prefix of `binary` and all keys inserted or updated after
+    // that. Valid only if `hasEstPrefix` is true.
+    std::string estPrefix;
+    bool hasEstPrefix;
 };
 
 } // namespace jungle

@@ -20,6 +20,7 @@ limitations under the License.
 #include "internal_helper.h"
 
 #include <algorithm>
+#include <iterator>
 #include <string_view>
 
 #include <assert.h>
@@ -46,6 +47,16 @@ static inline std::string_view to_view(const SizedBuf& buf) {
 
 static inline SizedBuf to_buf(const std::string& str) {
     return SizedBuf(str.size(), (void*)str.data());
+}
+
+static inline std::string join_split_key(const SizedBuf& prefix,
+                                         const SizedBuf& suffix)
+{
+    std::string key;
+    key.reserve(prefix.size + suffix.size);
+    key.append(to_view(prefix));
+    key.append(to_view(suffix));
+    return key;
 }
 
 static inline size_t entry_size(size_t key_len,
@@ -153,9 +164,25 @@ PackedBtreeNode::PackedBtreeNode()
     , largeNode(false)
     , height(DEFAULT_HEIGHT)
     , keyOffsetsStart(HEADER_SIZE)
+    , numReplacedKeys(0)
+    , replacedBinarySize(0)
+    , numDirtyLiveKeys(0)
+    , dirtyLiveSize(0)
+    , hasEstPrefix(false)
     {}
 
 PackedBtreeNode::~PackedBtreeNode() {}
+
+void PackedBtreeNode::readDirtyEntry(const std::string& key,
+                                     const DirtyEntry& entry,
+                                     EntryView& out)
+{
+    out.keyPrefix = SizedBuf();
+    out.keySuffix = to_buf(key);
+    out.seqNum = entry.seqNum;
+    out.meta = to_buf(entry.meta);
+    out.value = to_buf(entry.value);
+}
 
 void PackedBtreeNode::readBinaryEntry(size_t idx, EntryView& out) const {
     // `decode()` only verifies CRC, so a malformed entry can only come from
@@ -176,6 +203,11 @@ void PackedBtreeNode::readBinaryEntry(size_t idx, EntryView& out) const {
     out.keyPrefix = commonPrefix;
     (void)ok;
     assert(ok);
+}
+
+bool PackedBtreeNode::isTombstone(const std::string& key) const {
+    auto entry = dirtyMap.find(key);
+    return entry != dirtyMap.end() && entry->second.removed;
 }
 
 bool PackedBtreeNode::findInBinary(const SizedBuf& key, EntryView& out) const {
@@ -206,20 +238,90 @@ bool PackedBtreeNode::findLive(const SizedBuf& key, EntryView& out) const {
     auto entry = dirtyMap.find(to_view(key));
     if (entry != dirtyMap.end()) {
         if (entry->second.removed) return false;
-        out.keySuffix = to_buf(entry->first);
-        out.seqNum = entry->second.seqNum;
-        out.meta = to_buf(entry->second.meta);
-        out.value = to_buf(entry->second.value);
+        readDirtyEntry(entry->first, entry->second, out);
         return true;
     }
     return findInBinary(key, out);
 }
 
-PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
+bool PackedBtreeNode::findLiveFloor(const SizedBuf& key,
+                                    std::string& key_out,
+                                    EntryView& out) const
+{
+    // From `binary`: the last key <= `key`, skipping tombstones.
+    size_t lo = 0, hi = numBinaryKeys;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        EntryView entry;
+        readBinaryEntry(mid, entry);
+        if (cmp_split_key(entry.keyPrefix, entry.keySuffix, key) <= 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    bool found = false;
+    for (size_t idx = lo; idx > 0; --idx) {
+        readBinaryEntry(idx - 1, out);
+        key_out = join_split_key(out.keyPrefix, out.keySuffix);
+        if (!isTombstone(key_out)) {
+            found = true;
+            break;
+        }
+    }
+
+    // From `dirtyMap`. If a key exists in both, the one in `dirtyMap` wins.
+    auto dirty =
+        std::make_reverse_iterator(dirtyMap.upper_bound(to_view(key)));
+    while (dirty != dirtyMap.rend() && dirty->second.removed) dirty++;
+    if (dirty != dirtyMap.rend() && (!found || dirty->first >= key_out)) {
+        key_out = dirty->first;
+        readDirtyEntry(dirty->first, dirty->second, out);
+        return true;
+    }
+    return found;
+}
+
+bool PackedBtreeNode::findLiveFirst(std::string& key_out,
+                                    EntryView& out) const
+{
+    // From `binary`: the first key, skipping tombstones.
+    bool found = false;
+    for (size_t idx = 0; idx < numBinaryKeys; ++idx) {
+        readBinaryEntry(idx, out);
+        key_out = join_split_key(out.keyPrefix, out.keySuffix);
+        if (!isTombstone(key_out)) {
+            found = true;
+            break;
+        }
+    }
+
+    // From `dirtyMap`. If a key exists in both, the one in `dirtyMap` wins.
+    auto dirty = dirtyMap.begin();
+    while (dirty != dirtyMap.end() && dirty->second.removed) dirty++;
+    if (dirty != dirtyMap.end() && (!found || dirty->first <= key_out)) {
+        key_out = dirty->first;
+        readDirtyEntry(dirty->first, dirty->second, out);
+        return true;
+    }
+    return found;
+}
+
+void PackedBtreeNode::exportEntry(const EntryView& entry,
+                                  uint64_t* seq_num_out,
+                                  SizedBuf* meta_out,
+                                  SizedBuf* value_out)
+{
+    if (seq_num_out) *seq_num_out = entry.seqNum;
+    if (meta_out) meta_out->referTo(entry.meta);
+    if (value_out) value_out->referTo(entry.value);
+}
+
+void PackedBtreeNode::mergeEntries(std::vector<EntryView>& merged_out) const {
     // Merge `binary` and `dirtyMap` in key order.
     // If a key exists in both, the one in `dirtyMap` wins.
-    std::vector<EntryView> merged;
-    merged.reserve(numBinaryKeys + dirtyMap.size());
+    merged_out.clear();
+    merged_out.reserve(numBinaryKeys + dirtyMap.size());
 
     size_t idx = 0;
     auto dirty = dirtyMap.begin();
@@ -236,7 +338,7 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
         }
 
         if (cmp < 0) {
-            merged.push_back(bin_entry);
+            merged_out.push_back(bin_entry);
             idx++;
             continue;
         }
@@ -244,14 +346,95 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
 
         if (!dirty->second.removed) {
             EntryView dirty_entry;
-            dirty_entry.keySuffix = to_buf(dirty->first);
-            dirty_entry.seqNum = dirty->second.seqNum;
-            dirty_entry.meta = to_buf(dirty->second.meta);
-            dirty_entry.value = to_buf(dirty->second.value);
-            merged.push_back(dirty_entry);
+            readDirtyEntry(dirty->first, dirty->second, dirty_entry);
+            merged_out.push_back(dirty_entry);
         }
         dirty++;
     }
+}
+
+void PackedBtreeNode::resetDirtyStats() {
+    numReplacedKeys = 0;
+    replacedBinarySize = 0;
+    numDirtyLiveKeys = 0;
+    dirtyLiveSize = 0;
+    hasEstPrefix = (numBinaryKeys > 0);
+    estPrefix.assign(to_view(commonPrefix));
+}
+
+void PackedBtreeNode::addDirtyStats(const std::string& key,
+                                    const DirtyEntry& entry)
+{
+    if (entry.binarySize) {
+        numReplacedKeys++;
+        replacedBinarySize += entry.binarySize;
+    }
+    if (!entry.removed) {
+        numDirtyLiveKeys++;
+        dirtyLiveSize += entry_size(key.size(), entry.seqNum,
+                                    entry.meta.size(), entry.value.size());
+    }
+}
+
+void PackedBtreeNode::removeDirtyStats(const std::string& key,
+                                       const DirtyEntry& entry)
+{
+    if (entry.binarySize) {
+        numReplacedKeys--;
+        replacedBinarySize -= entry.binarySize;
+    }
+    if (!entry.removed) {
+        numDirtyLiveKeys--;
+        dirtyLiveSize -= entry_size(key.size(), entry.seqNum,
+                                    entry.meta.size(), entry.value.size());
+    }
+}
+
+void PackedBtreeNode::shrinkEstPrefix(const SizedBuf& key) {
+    if (!hasEstPrefix) {
+        estPrefix.assign(to_view(key));
+        hasEstPrefix = true;
+        return;
+    }
+    size_t len = 0;
+    while (len < estPrefix.size() && len < key.size &&
+           (uint8_t)estPrefix[len] == key.data[len]) {
+        len++;
+    }
+    estPrefix.resize(len);
+}
+
+size_t PackedBtreeNode::getEstimatedSize() const {
+    size_t num_keys = getNumKeys();
+    size_t prefix_len = hasEstPrefix ? estPrefix.size() : 0;
+
+    // Tuples in `binary` that are not replaced by `dirtyMap`. Their keys
+    // get longer if the common prefix gets shorter.
+    size_t binary_tuples_size = 0;
+    if (numBinaryKeys) {
+        binary_tuples_size = binary.size() - keyOffsetsStart -
+                             numBinaryKeys * (largeNode ? 4 : 2) -
+                             replacedBinarySize +
+                             (numBinaryKeys - numReplacedKeys) *
+                             (commonPrefix.size - prefix_len);
+    }
+    // Keys in `dirtyMap` are full keys, and all of them start with
+    // `estPrefix`.
+    size_t dirty_tuples_size = dirtyLiveSize - numDirtyLiveKeys * prefix_len;
+
+    size_t size = HEADER_SIZE + RwSerializer::estUVarSize(prefix_len) +
+                  prefix_len + num_keys * 2 +
+                  binary_tuples_size + dirty_tuples_size;
+    if (size > MAX_SMALL_NODE_SIZE) {
+        // 4-byte key offsets.
+        size += num_keys * 2;
+    }
+    return size;
+}
+
+PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
+    std::vector<EntryView> merged;
+    mergeEntries(merged);
 
     size_t num_keys = merged.size();
     if (num_keys > MAX_NUM_KEYS) {
@@ -350,6 +533,7 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
                      binary.data() + key_offsets_start - prefix_len);
     keyOffsetsStart = key_offsets_start;
     dirtyMap.clear();
+    resetDirtyStats();
 
     encoded_out.referTo(SizedBuf(binary.size(), binary.data()));
     return PackedBtreeStatus::OK;
@@ -425,6 +609,7 @@ PackedBtreeStatus PackedBtreeNode::decode(const SizedBuf& encoded) {
                      binary.data() + key_offsets_start - prefix_len);
     keyOffsetsStart = key_offsets_start;
     dirtyMap.clear();
+    resetDirtyStats();
     return PackedBtreeStatus::OK;
 }
 
@@ -450,12 +635,21 @@ PackedBtreeStatus PackedBtreeNode::insert(const SizedBuf& key,
         return PackedBtreeStatus::KEY_ALREADY_EXISTS;
     }
 
-    // May overwrite a tombstone.
-    DirtyEntry& entry = dirtyMap[std::string(to_view(key))];
-    entry.removed = false;
-    entry.seqNum = seq_num;
-    entry.meta.assign(to_view(meta));
-    entry.value.assign(to_view(value));
+    // May overwrite a tombstone. Otherwise, the key does not exist in
+    // `binary`, so `binarySize` is 0.
+    auto entry = dirtyMap.find(to_view(key));
+    if (entry == dirtyMap.end()) {
+        entry = dirtyMap.emplace(std::string(to_view(key)),
+                                 DirtyEntry()).first;
+    } else {
+        removeDirtyStats(entry->first, entry->second);
+    }
+    entry->second.removed = false;
+    entry->second.seqNum = seq_num;
+    entry->second.meta.assign(to_view(meta));
+    entry->second.value.assign(to_view(value));
+    addDirtyStats(entry->first, entry->second);
+    shrinkEstPrefix(key);
     return PackedBtreeStatus::OK;
 }
 
@@ -479,13 +673,20 @@ PackedBtreeStatus PackedBtreeNode::update(const SizedBuf& key,
         DirtyEntry new_entry;
         if (!meta) new_entry.meta.assign(to_view(existing.meta));
         if (!value) new_entry.value.assign(to_view(existing.value));
+        new_entry.binarySize = entry_size(existing.keySuffix.size,
+                                          existing.seqNum,
+                                          existing.meta.size,
+                                          existing.value.size);
         entry = dirtyMap.emplace(std::string(to_view(key)),
                                  std::move(new_entry)).first;
+    } else {
+        removeDirtyStats(entry->first, entry->second);
     }
 
     entry->second.seqNum = seq_num;
     if (meta) entry->second.meta.assign(to_view(*meta));
     if (value) entry->second.value.assign(to_view(*value));
+    addDirtyStats(entry->first, entry->second);
     return PackedBtreeStatus::OK;
 }
 
@@ -495,17 +696,30 @@ PackedBtreeStatus PackedBtreeNode::remove(const SizedBuf& key) {
         return PackedBtreeStatus::KEY_NOT_FOUND;
     }
 
+    auto entry = dirtyMap.find(to_view(key));
+    if (entry != dirtyMap.end()) {
+        removeDirtyStats(entry->first, entry->second);
+    }
+
     EntryView bin_entry;
     if (findInBinary(key, bin_entry)) {
         // Leave a tombstone to hide the one in `binary`.
-        DirtyEntry& entry = dirtyMap[std::string(to_view(key))];
-        entry.removed = true;
-        entry.seqNum = 0;
-        entry.meta.clear();
-        entry.value.clear();
+        if (entry == dirtyMap.end()) {
+            entry = dirtyMap.emplace(std::string(to_view(key)),
+                                     DirtyEntry()).first;
+            entry->second.binarySize = entry_size(bin_entry.keySuffix.size,
+                                                  bin_entry.seqNum,
+                                                  bin_entry.meta.size,
+                                                  bin_entry.value.size);
+        }
+        entry->second.removed = true;
+        entry->second.seqNum = 0;
+        entry->second.meta.clear();
+        entry->second.value.clear();
+        addDirtyStats(entry->first, entry->second);
     } else {
         // Exists in `dirtyMap` only.
-        dirtyMap.erase(dirtyMap.find(to_view(key)));
+        dirtyMap.erase(entry);
     }
     return PackedBtreeStatus::OK;
 }
@@ -519,9 +733,72 @@ PackedBtreeStatus PackedBtreeNode::get(const SizedBuf& key,
     if (!findLive(key, entry)) {
         return PackedBtreeStatus::KEY_NOT_FOUND;
     }
-    if (seq_num_out) *seq_num_out = entry.seqNum;
-    if (meta_out) meta_out->referTo(entry.meta);
-    if (value_out) value_out->referTo(entry.value);
+    exportEntry(entry, seq_num_out, meta_out, value_out);
+    return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtreeNode::getFloor(const SizedBuf& key,
+                                            std::string* key_out,
+                                            uint64_t* seq_num_out,
+                                            SizedBuf* meta_out,
+                                            SizedBuf* value_out) const
+{
+    std::string found_key;
+    EntryView entry;
+    if (!findLiveFloor(key, found_key, entry)) {
+        return PackedBtreeStatus::KEY_NOT_FOUND;
+    }
+    if (key_out) key_out->swap(found_key);
+    exportEntry(entry, seq_num_out, meta_out, value_out);
+    return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtreeNode::getFirst(std::string* key_out,
+                                            uint64_t* seq_num_out,
+                                            SizedBuf* meta_out,
+                                            SizedBuf* value_out) const
+{
+    std::string found_key;
+    EntryView entry;
+    if (!findLiveFirst(found_key, entry)) {
+        return PackedBtreeStatus::KEY_NOT_FOUND;
+    }
+    if (key_out) key_out->swap(found_key);
+    exportEntry(entry, seq_num_out, meta_out, value_out);
+    return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtreeNode::split(PackedBtreeNode& right_out,
+                                         std::string& middle_key_out)
+{
+    if (getNumKeys() < 2 || right_out.getNumKeys() > 0) {
+        return PackedBtreeStatus::INVALID_PARAMETERS;
+    }
+
+    std::vector<EntryView> merged;
+    mergeEntries(merged);
+    assert(merged.size() == getNumKeys());
+
+    right_out.setHeight(height);
+    std::vector<std::string> moved_keys;
+    for (size_t idx = merged.size() / 2; idx < merged.size(); ++idx) {
+        const EntryView& entry = merged[idx];
+        moved_keys.push_back(join_split_key(entry.keyPrefix, entry.keySuffix));
+        PackedBtreeStatus s = right_out.insert(SizedBuf(moved_keys.back()),
+                                               entry.seqNum,
+                                               entry.meta,
+                                               entry.value);
+        (void)s;
+        assert(s);
+    }
+
+    // `merged` refers to `dirtyMap`, so remove them after all are copied.
+    for (const std::string& key: moved_keys) {
+        PackedBtreeStatus s = remove(SizedBuf(key));
+        (void)s;
+        assert(s);
+    }
+    middle_key_out = moved_keys.front();
     return PackedBtreeStatus::OK;
 }
 

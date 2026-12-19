@@ -16,6 +16,14 @@ Packed B+tree is Jungle's own append-only B+tree. It is being developed as an al
   * [Encode](#encode)
   * [Decode](#decode)
   * [Key ordering](#key-ordering)
+* [Tree](#tree)
+  * [Structure](#structure)
+  * [File operations](#file-operations)
+  * [Options](#options)
+  * [In-memory nodes](#in-memory-nodes)
+  * [Tree APIs](#tree-apis)
+  * [Split](#split)
+  * [Commit](#commit)
 * [Serialization helpers](#serialization-helpers)
 * [Source files](#source-files)
 
@@ -38,7 +46,9 @@ The work is being done in steps.
 | Step | Status |
 |---|---|
 | Node (`PackedBtreeNode`): encoded format, encode/decode, point operations | Done |
-| Tree structure, file layout, and integration with table files | Not started |
+| Tree (`PackedBtree`): traversal, point operations, dirty nodes, and commit | Done |
+| Node split | Done |
+| File layout and integration with table files | Not started |
 
 
 -----
@@ -150,7 +160,23 @@ How full a node should be before it is split is a decision for the tree layer, n
 
 Modifications (insert, update, remove) only touch the dirty map. A lookup checks the dirty map first, and then binary-searches the binary through its key offset array. For the binary, a key not starting with its common prefix is not found without a search; otherwise the rest of the key is compared with the keys in tuples. `encode()` merges both into a new binary, which replaces the current binary, and clears the dirty map.
 
+`getFloor()` and `getFirst()` find a candidate from each of the binary and the dirty map, skipping tombstones, and take the bigger (or smaller) one. If both have the same key, the one in the dirty map wins.
+
 Tombstones are needed only for keys that exist in the binary. Removing a key that exists only in the dirty map simply erases it from the dirty map.
+
+`split()` merges the binary and dirty map, inserts the latter half into the right node, and then removes them from this node. Hence keys moved from the binary become tombstones, and this node keeps its binary until the next `encode()`.
+
+##### [Size estimation](#contents)
+
+To decide a split at every modification, the node estimates its encoded size without merging the binary and dirty map. It keeps the following statistics of the dirty map, updated by each modification and reset by `encode()` and `decode()`:
+
+* the number of entries replacing (updating or removing) a key in the binary, and the sum of the sizes of the replaced tuples in the binary,
+* the number of entries that are not tombstones, and the sum of their tuple sizes with full keys, and
+* the estimated common prefix: the common prefix of the binary, shrunk by every inserted key (for an empty binary, the first inserted key).
+
+Then the estimated size is the header, the estimated common prefix, the key offsets, the tuples in the binary that are not replaced (each of whose keys gets longer if the common prefix shrinks), and the tuples in the dirty map (whose keys exclude the estimated common prefix). If it exceeds `MAX_SMALL_NODE_SIZE`, 4-byte key offsets are counted.
+
+The estimated common prefix never gets longer before the next encode, while the actual common prefix can get longer by removing the first or last key. Hence the estimation is exact if the common prefix does not get longer, and an overestimation otherwise. The only exception is a node with a single key, where the longer common prefix length may take one more byte.
 
 `PackedBtreeNode` is not thread-safe.
 
@@ -166,6 +192,11 @@ All APIs return `PackedBtreeStatus` ([packed_btree_status.h](../src/packed_btree
 | `update(key, seq_num, meta*, value*)` | Update an existing key. The sequence number is always replaced. For meta and value, `nullptr` keeps the current one; both being `nullptr` updates the sequence number only. Returns `KEY_NOT_FOUND` if the key does not exist. |
 | `remove(key)` | Remove an existing key. Returns `KEY_NOT_FOUND` if the key does not exist. |
 | `get(key, seq_num_out*, meta_out*, value_out*)` | Find a key. Returned meta and value refer to the memory owned by the node (zero-copy), valid until the next non-const call. Any output can be `nullptr`. |
+| `getFloor(key, key_out*, seq_num_out*, meta_out*, value_out*)` | Find the largest key equal to or smaller than the given key. `key_out` is a copy, since a key in the binary is split into the common prefix and the rest. Other outputs are the same as `get()`. Returns `KEY_NOT_FOUND` if there is no such key. |
+| `getFirst(key_out*, seq_num_out*, meta_out*, value_out*)` | Find the smallest key. Outputs are the same as `getFloor()`. Returns `KEY_NOT_FOUND` if the node is empty. |
+| `getNumKeys()` | Number of keys, including the dirty map. Exact. |
+| `getEstimatedSize()` | Estimated size of the node when it is encoded, without encoding it. See [Size estimation](#size-estimation). |
+| `split(right_out, middle_key_out)` | Move the key at index `getNumKeys() / 2` (the middle key) and all keys bigger than that to `right_out`, which gets the same height. Returns `INVALID_PARAMETERS` if the node has less than 2 keys, or `right_out` is not empty. |
 | `getHeight()` | Height of the node. `1` (`DEFAULT_HEIGHT`) for a new node, or the height of the last decoded binary. |
 | `setHeight(height)` | Set the height, written at the next `encode()`. Returns `INVALID_PARAMETERS` if it is 0. |
 
@@ -174,7 +205,7 @@ Status codes:
 | Status | Meaning |
 |---|---|
 | `OK` | Succeeded. |
-| `INVALID_PARAMETERS` | Key or meta is too long, or height is 0. |
+| `INVALID_PARAMETERS` | Key or meta is too long, height is 0, or `split()` on a node of less than 2 keys or to a non-empty node. |
 | `KEY_NOT_FOUND` | The key does not exist. |
 | `KEY_ALREADY_EXISTS` | `insert()` on an existing key. |
 | `INVALID_MAGIC` | The magic number is not `PACK`. |
@@ -217,6 +248,113 @@ Empty key is a valid key, and is the smallest key.
 
 
 -----
+### [Tree](#contents)
+
+`PackedBtree` is a tree of `PackedBtreeNode`s.
+
+#### [Structure](#contents)
+
+* **Terminal node** (height 1) has records: key, sequence number, meta, and value.
+* **Non-terminal node** (height > 1) has its children. Each tuple is:
+
+  | Field | Content |
+  |---|---|
+  | Key | Separator key: equal to or smaller than all keys of the child. It is the smallest key of the child when the child is added, and lowered by inserting a smaller key. Removing keys does not change it. |
+  | Sequence number | `0` |
+  | Meta | Empty |
+  | Value | Offset of the child in the file, in big endian without leading zero bytes (same as the UVar body). Offset `0` is an empty value. At most 8 bytes. |
+
+  The value length of the tuple already tells the length, so the offset does not need its own length byte.
+
+A key goes to the child whose separator key is the largest one equal to or smaller than the key (`getFloor()`). If the key is smaller than all separator keys, it goes to the first child (`getFirst()`). The latter happens only for a key smaller than all keys in the tree, since every separator key is equal to or smaller than all keys of its child.
+
+When `insert()` puts such a key into the first child, it replaces the separator key of the first child with the new key, at every level of the path where the key is smaller than the separator key. The entry is removed and re-inserted with the new key and the same offset, and the dirty child is re-keyed accordingly.
+
+The height of a child should be exactly the height of its parent - 1; otherwise `CORRUPTED_NODE` is returned. This also guarantees that a traversal always ends, even with a corrupted offset. A non-terminal node without any children, or a child offset longer than 8 bytes, is also `CORRUPTED_NODE`.
+
+The tree keeps a header in memory, which has the offset of the root node of the last commit (`INVALID_OFFSET` if never committed). Persisting it is up to the caller.
+
+
+#### [File operations](#contents)
+
+The tree reads and appends nodes through an abstract class, `PackedBtreeFileOps`:
+
+| API | Description |
+|---|---|
+| `read(offset, node_out)` | Read the node at the given offset, and decode it into `node_out`. |
+| `append(encoded, offset_out)` | Append the given encoded node, and return the offset where it starts. |
+
+`append()` takes the encoded binary rather than the node, so that encoding (and its failure such as `NODE_SIZE_EXCEEDED`) stays in the tree, and the file operations do only I/O. Since a node is self-describing with its node length, `read()` can read a speculative size and pass it to `decode()` as-is.
+
+#### [Options](#contents)
+
+`PackedBtree` takes `PackedBtreeOptions`:
+
+| Option | Default | Description |
+|---|---|---|
+| `fileOps` | `nullptr` | `PackedBtreeFileOps` to read and append nodes. Not owned, should outlive the tree. |
+| `maxTerminalNodeSize` | 4096 | A terminal node is split if its estimated size exceeds this. |
+| `maxNonTerminalNodeSize` | 4096 | A non-terminal node is split if its estimated size exceeds this. |
+
+#### [In-memory nodes](#contents)
+
+* The root node is always in memory.
+* A node read from the file for a lookup is freed when the lookup returns.
+* When an insert, update, or remove succeeds, the terminal node and all nodes on the path from the root are kept in memory as *dirty* nodes. Each in-memory node has a map of its dirty children, keyed by their separator keys. A traversal checks this map first, so a dirty node is never read from the file again until the next commit.
+* If the operation fails (e.g., `KEY_NOT_FOUND`), the nodes read for it are not kept.
+
+#### [Tree APIs](#contents)
+
+| API | Description |
+|---|---|
+| `PackedBtree(options)` | Create an empty tree, which has an empty root node (height 1) in memory. It is appended at the first `commit()`. |
+| `open(root_offset)` | Read the root node at the given offset, and discard all uncommitted changes. If reading fails, nothing is changed. |
+| `getHeader()` | The header, which has the root offset of the last commit. |
+| `getHeight()` | The height of the root node. |
+| `insert()`, `update()`, `remove()` | Same as the node APIs, on the terminal node of the key. `insert()` and `update()` then split nodes if needed (see [Split](#split)). |
+| `get(key, seq_num_out*, meta_out*, value_out*)` | Same as the node API, but meta and value are copied into newly allocated `SizedBuf`s, since the node may be freed on return. The caller should free them (`SizedBuf::free()` or `SizedBuf::Holder`). |
+| `commit()` | See [Commit](#commit). |
+
+Errors from `PackedBtreeFileOps` are returned as they are. `PackedBtree` is not thread-safe.
+
+#### [Split](#contents)
+
+After a successful insert or update, starting from the terminal node and going up to the root, each node on the path is split if:
+
+* its estimated size (`getEstimatedSize()`) exceeds the max node size of its kind, and
+* it has at least 2 keys.
+
+Otherwise, the loop stops there. Update is included since a bigger meta or value can also make the node exceed the max size. Remove only makes the node smaller.
+
+To split a node:
+
+1. `split()` the node into a new right node. The middle key is the first key of the right node.
+2. Dirty children of the node whose separator keys are equal to or bigger than the middle key move to the right node, along with their entries.
+3. If the node is the root, a new root of height + 1 is created on top of them, with two entries: the first key of the old root, and the middle key. The loop ends here, so the tree grows by at most 1 level per operation. If the root is already of height 255, it is not split.
+4. Otherwise, an entry of the middle key is added to the parent, and the right node becomes a dirty child of the parent. Then the parent is checked in the next iteration, so splits can cascade up to the root.
+
+All nodes involved are already in memory as dirty nodes, and a new node exists only in memory until the next commit. Entries for new nodes get a placeholder offset of 8 bytes (`INVALID_OFFSET`), which is replaced with the actual offset at commit. It is the longest possible offset, so that the size of a non-terminal node is not underestimated.
+
+Since the separator key of a node is equal to or smaller than its first key, and the middle key is bigger than the first key, the middle key is always bigger than the separator key of the node, and smaller than the next separator key in the parent. Hence the new entry goes right after the entry of the split node.
+
+Each node is split only once per operation, so a half can still exceed the max size if records are big (e.g., two records, each of which is bigger than the max size). A non-terminal node can also slightly exceed the max size at commit, as the offsets of its existing children can get longer.
+
+Nodes are never merged or rebalanced. Since the tree is append-only, compaction, which rewrites the tree, has that effect.
+
+#### [Commit](#contents)
+
+`commit()` does nothing if nothing has been modified since the last commit or open. Otherwise, starting from the root:
+
+1. Commit each dirty child recursively, and update the child's entry in this node with the new offset (sequence number `0`, meta kept).
+2. Encode this node and append it.
+3. After the root is appended, set its offset in the header, and free all in-memory nodes except for the root.
+
+Since it is copy-on-write, unmodified subtrees are shared with the previous root, and the previous root still sees the old data.
+
+If any step fails, the header is not changed and all in-memory nodes are kept, so that no change is lost and `commit()` can be retried. Nodes appended before the failure are left unreferenced, and children already appended are appended again at the retry.
+
+
+-----
 ### [Serialization helpers](#contents)
 
 Encoding and decoding use the existing `RwSerializer` ([internal_helper.h](../src/internal_helper.h)), which got the following APIs for Packed B+tree:
@@ -238,5 +376,7 @@ Keys, metas, and values are not copied out by `RwSerializer::get()`. Instead, th
 | File | Description |
 |---|---|
 | [src/packed_btree_node.h](../src/packed_btree_node.h), [src/packed_btree_node.cc](../src/packed_btree_node.cc) | `PackedBtreeNode`. |
+| [src/packed_btree.h](../src/packed_btree.h), [src/packed_btree.cc](../src/packed_btree.cc) | `PackedBtree` and `PackedBtreeFileOps`. |
 | [src/packed_btree_status.h](../src/packed_btree_status.h) | `PackedBtreeStatus`. |
-| [tests/unit/packed_btree_node_test.cc](../tests/unit/packed_btree_node_test.cc) | Unit tests: byte-level format, basic and random operations against a model, common prefix changes, corruption detection, decoding from a bigger buffer, height, small/large node transition, and limits. |
+| [tests/unit/packed_btree_node_test.cc](../tests/unit/packed_btree_node_test.cc) | Unit tests: byte-level format, basic and random operations against a model, floor and first lookups, size estimation (exact without common prefix, and never underestimated), split, common prefix changes, corruption detection, decoding from a bigger buffer, height, small/large node transition, and limits. |
+| [tests/unit/packed_btree_test.cc](../tests/unit/packed_btree_test.cc) | Unit tests with an in-memory `PackedBtreeFileOps`: empty tree, single node, a hand-built tree of height 3 (routing, dirty nodes kept in memory, commit cascade, old root snapshot), random operations against a model, read and append failures at each step, corrupted non-terminal nodes, and split: ascending/descending/random inserts, cascading splits up to the root, split by update, records bigger than the max size, and random operations with commit failures. After each commit, the tree is walked through the file to verify heights, that all keys of each child are within its separator key and the next one, node sizes, and all records. |
