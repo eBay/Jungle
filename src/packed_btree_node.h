@@ -42,14 +42,19 @@ namespace jungle {
  *   format version                     1 byte
  *   flags                              3 bytes
  *   number of keys (N)                 2 bytes
+ *   common prefix length (P)           UVar
+ *   common prefix                      P bytes
  *   key offsets in the node            2 bytes * N (4 bytes if LARGE_NODE)
  *   N key-meta-value tuples, sorted by key:
  *     key length                       2 bytes
  *     meta length                      2 bytes
  *     value length                     UVar
- *     key, meta, value
+ *     sequence number                  UVar
+ *     key (excluding common prefix), meta, value
  *
  * All integers are encoded in big endian.
+ * Common prefix is the longest common prefix of all keys in the node,
+ * and each tuple stores only the rest of its key.
  *
  *   << Flags >>
  *   0x000001   LARGE_NODE: key offsets are 4 bytes instead of 2 bytes.
@@ -100,17 +105,20 @@ public:
      * Insert a new key. Returns `KEY_ALREADY_EXISTS` if the key exists.
      */
     PackedBtreeStatus insert(const SizedBuf& key,
+                             uint64_t seq_num,
                              const SizedBuf& meta,
                              const SizedBuf& value);
 
     /**
-     * Update the meta and/or value of an existing key.
-     * Returns `KEY_NOT_FOUND` if the key does not exist.
+     * Update the sequence number, and the meta and/or value of
+     * an existing key. Returns `KEY_NOT_FOUND` if the key does not exist.
      *
+     * @param seq_num Always replaces the current sequence number.
      * @param meta If `nullptr`, the current meta is kept.
      * @param value If `nullptr`, the current value is kept.
      */
     PackedBtreeStatus update(const SizedBuf& key,
+                             uint64_t seq_num,
                              const SizedBuf* meta,
                              const SizedBuf* value);
 
@@ -126,24 +134,33 @@ public:
      * Returned meta and value refer to the memory owned by this node,
      * valid until the next non-const call.
      *
+     * @param[out] seq_num_out Can be `nullptr`.
      * @param[out] meta_out Can be `nullptr`.
      * @param[out] value_out Can be `nullptr`.
      */
     PackedBtreeStatus get(const SizedBuf& key,
+                          uint64_t* seq_num_out,
                           SizedBuf* meta_out,
                           SizedBuf* value_out) const;
 
 private:
     struct DirtyEntry {
-        DirtyEntry() : removed(false) {}
+        DirtyEntry() : removed(false), seqNum(0) {}
         bool removed;
+        uint64_t seqNum;
         std::string meta;
         std::string value;
     };
 
     // Refers to the memory of either `binary` or `dirtyMap`.
+    // The full key is `keyPrefix` + `keySuffix`. `keyPrefix` is the
+    // common prefix of `binary`, or empty for `dirtyMap`.
     struct EntryView {
-        SizedBuf key;
+        EntryView() : seqNum(0) {}
+        size_t keySize() const { return keyPrefix.size + keySuffix.size; }
+        SizedBuf keyPrefix;
+        SizedBuf keySuffix;
+        uint64_t seqNum;
         SizedBuf meta;
         SizedBuf value;
     };
@@ -162,6 +179,12 @@ private:
 
     // True if `binary` is LARGE_NODE.
     bool largeNode;
+
+    // Common prefix of the keys in `binary`, referring to its memory.
+    SizedBuf commonPrefix;
+
+    // Position of the key offset array in `binary`.
+    size_t keyOffsetsStart;
 
     // Keys modified after the last encode or decode.
     // Removed keys that exist in `binary` are kept as tombstones.

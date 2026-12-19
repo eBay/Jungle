@@ -19,6 +19,7 @@ limitations under the License.
 #include "crc32.h"
 #include "internal_helper.h"
 
+#include <algorithm>
 #include <string_view>
 
 #include <assert.h>
@@ -46,20 +47,80 @@ static inline SizedBuf to_buf(const std::string& str) {
 }
 
 static inline size_t entry_size(size_t key_len,
+                                uint64_t seq_num,
                                 size_t meta_len,
                                 size_t value_len)
 {
     return ENTRY_FIXED_SIZE + RwSerializer::estUVarSize(value_len) +
+           RwSerializer::estUVarSize(seq_num) +
            key_len + meta_len + value_len;
+}
+
+// Compare the key split into `prefix` + `suffix` with `key`.
+static int cmp_split_key(const SizedBuf& prefix,
+                         const SizedBuf& suffix,
+                         const SizedBuf& key)
+{
+    size_t len = std::min(prefix.size, key.size);
+    int cmp = SizedBuf::cmp(SizedBuf(len, prefix.data),
+                            SizedBuf(len, key.data));
+    if (cmp != 0) return cmp;
+    // `key` is a prefix of `prefix`, so it is smaller.
+    if (key.size < prefix.size) return 1;
+    return SizedBuf::cmp(suffix, SizedBuf(key.size - prefix.size,
+                                          key.data + prefix.size));
+}
+
+static inline uint8_t split_key_at(const SizedBuf& prefix,
+                                   const SizedBuf& suffix,
+                                   size_t idx)
+{
+    return (idx < prefix.size) ? prefix.data[idx]
+                               : suffix.data[idx - prefix.size];
+}
+
+// Write [begin, end) of the key split into `prefix` + `suffix`.
+static void put_split_key(RwSerializer& rws,
+                          const SizedBuf& prefix,
+                          const SizedBuf& suffix,
+                          size_t begin,
+                          size_t end)
+{
+    if (begin >= end) return;
+    if (begin < prefix.size) {
+        size_t prefix_end = std::min(end, (size_t)prefix.size);
+        rws.put(prefix.data + begin, prefix_end - begin);
+    }
+    if (end > prefix.size) {
+        size_t suffix_begin = std::max(begin, (size_t)prefix.size) -
+                              prefix.size;
+        rws.put(suffix.data + suffix_begin,
+                end - prefix.size - suffix_begin);
+    }
+}
+
+// If `key` starts with `prefix`, set the rest of `key` to `suffix_out`.
+static bool strip_prefix(const SizedBuf& key,
+                         const SizedBuf& prefix,
+                         SizedBuf& suffix_out)
+{
+    if (key.size < prefix.size) return false;
+    if (SizedBuf::cmp(SizedBuf(prefix.size, key.data), prefix) != 0) {
+        return false;
+    }
+    suffix_out.set(key.size - prefix.size, key.data + prefix.size);
+    return true;
 }
 
 // Parse the key-meta-value tuple at the given offset of `node`,
 // with bounds check. `rws` should be a serializer of `node`.
-// Returned key, meta, and value refer to the memory of `node`.
+// Returned key (excluding common prefix), meta, and value refer to
+// the memory of `node`.
 static bool parse_entry(RwSerializer& rws,
                         const uint8_t* node,
                         size_t offset,
                         SizedBuf& key_out,
+                        uint64_t& seq_num_out,
                         SizedBuf& meta_out,
                         SizedBuf& value_out)
 {
@@ -70,6 +131,7 @@ static bool parse_entry(RwSerializer& rws,
     size_t key_len = rws.getU16(s);
     size_t meta_len = rws.getU16(s);
     uint64_t value_len = rws.getUVar(s);
+    if (s) seq_num_out = rws.getUVar(s);
     if (!s) return false;
     if (value_len > rws.size() ||
         !rws.available(key_len + meta_len + value_len)) {
@@ -87,6 +149,7 @@ static bool parse_entry(RwSerializer& rws,
 PackedBtreeNode::PackedBtreeNode()
     : numBinaryKeys(0)
     , largeNode(false)
+    , keyOffsetsStart(HEADER_SIZE)
     {}
 
 PackedBtreeNode::~PackedBtreeNode() {}
@@ -99,25 +162,30 @@ void PackedBtreeNode::readBinaryEntry(size_t idx, EntryView& out) const {
     Status s;
     size_t offset = 0;
     if (largeNode) {
-        rws.pos(HEADER_SIZE + idx * 4);
+        rws.pos(keyOffsetsStart + idx * 4);
         offset = rws.getU32(s);
     } else {
-        rws.pos(HEADER_SIZE + idx * 2);
+        rws.pos(keyOffsetsStart + idx * 2);
         offset = rws.getU16(s);
     }
     bool ok = parse_entry(rws, binary.data(), offset,
-                          out.key, out.meta, out.value);
+                          out.keySuffix, out.seqNum, out.meta, out.value);
+    out.keyPrefix = commonPrefix;
     (void)ok;
     assert(ok);
 }
 
 bool PackedBtreeNode::findInBinary(const SizedBuf& key, EntryView& out) const {
+    // All keys in `binary` start with the common prefix.
+    SizedBuf suffix;
+    if (!strip_prefix(key, commonPrefix, suffix)) return false;
+
     size_t lo = 0, hi = numBinaryKeys;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         EntryView entry;
         readBinaryEntry(mid, entry);
-        int cmp = SizedBuf::cmp(entry.key, key);
+        int cmp = SizedBuf::cmp(entry.keySuffix, suffix);
         if (cmp == 0) {
             out = entry;
             return true;
@@ -135,7 +203,8 @@ bool PackedBtreeNode::findLive(const SizedBuf& key, EntryView& out) const {
     auto entry = dirtyMap.find(to_view(key));
     if (entry != dirtyMap.end()) {
         if (entry->second.removed) return false;
-        out.key = to_buf(entry->first);
+        out.keySuffix = to_buf(entry->first);
+        out.seqNum = entry->second.seqNum;
         out.meta = to_buf(entry->second.meta);
         out.value = to_buf(entry->second.value);
         return true;
@@ -158,7 +227,9 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
             readBinaryEntry(idx, bin_entry);
             cmp = (dirty == dirtyMap.end())
                   ? -1
-                  : SizedBuf::cmp(bin_entry.key, to_buf(dirty->first));
+                  : cmp_split_key(bin_entry.keyPrefix,
+                                  bin_entry.keySuffix,
+                                  to_buf(dirty->first));
         }
 
         if (cmp < 0) {
@@ -170,7 +241,8 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
 
         if (!dirty->second.removed) {
             EntryView dirty_entry;
-            dirty_entry.key = to_buf(dirty->first);
+            dirty_entry.keySuffix = to_buf(dirty->first);
+            dirty_entry.seqNum = dirty->second.seqNum;
             dirty_entry.meta = to_buf(dirty->second.meta);
             dirty_entry.value = to_buf(dirty->second.value);
             merged.push_back(dirty_entry);
@@ -183,17 +255,36 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
         return PackedBtreeStatus::NODE_SIZE_EXCEEDED;
     }
 
+    // Since keys are sorted, the common prefix of the first and last keys
+    // is the common prefix of all keys.
+    size_t prefix_len = 0;
+    if (num_keys) {
+        const EntryView& first = merged.front();
+        const EntryView& last = merged.back();
+        size_t max_len = std::min(first.keySize(), last.keySize());
+        while (prefix_len < max_len &&
+               split_key_at(first.keyPrefix, first.keySuffix, prefix_len) ==
+               split_key_at(last.keyPrefix, last.keySuffix, prefix_len)) {
+            prefix_len++;
+        }
+    }
+
     size_t entries_size = 0;
     for (const EntryView& entry: merged) {
-        entries_size += entry_size(entry.key.size,
+        entries_size += entry_size(entry.keySize() - prefix_len,
+                                   entry.seqNum,
                                    entry.meta.size,
                                    entry.value.size);
     }
 
+    size_t key_offsets_start =
+        HEADER_SIZE + RwSerializer::estUVarSize(prefix_len) + prefix_len;
+
     // Use 4-byte key offsets only if 2-byte ones cannot address the node.
-    bool large_node =
-        (HEADER_SIZE + num_keys * 2 + entries_size > MAX_SMALL_NODE_SIZE);
-    size_t entries_start = HEADER_SIZE + num_keys * (large_node ? 4 : 2);
+    bool large_node = (key_offsets_start + num_keys * 2 + entries_size >
+                       MAX_SMALL_NODE_SIZE);
+    size_t entries_start =
+        key_offsets_start + num_keys * (large_node ? 4 : 2);
     size_t total_size = entries_start + entries_size;
     if (total_size > MAX_NODE_SIZE) {
         return PackedBtreeStatus::NODE_SIZE_EXCEEDED;
@@ -208,6 +299,12 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
     rws.putU8(FORMAT_VERSION);
     rws.putU24(large_node ? FLAG_LARGE_NODE : 0);
     rws.putU16(num_keys);
+    rws.putUVar(prefix_len);
+    if (num_keys) {
+        const EntryView& first = merged.front();
+        put_split_key(rws, first.keyPrefix, first.keySuffix, 0, prefix_len);
+    }
+    assert(rws.pos() == key_offsets_start);
 
     size_t offset = entries_start;
     for (const EntryView& entry: merged) {
@@ -216,16 +313,19 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
         } else {
             rws.putU16(offset);
         }
-        offset += entry_size(entry.key.size,
+        offset += entry_size(entry.keySize() - prefix_len,
+                             entry.seqNum,
                              entry.meta.size,
                              entry.value.size);
     }
 
     for (const EntryView& entry: merged) {
-        rws.putU16(entry.key.size);
+        rws.putU16(entry.keySize() - prefix_len);
         rws.putU16(entry.meta.size);
         rws.putUVar(entry.value.size);
-        if (entry.key.size) rws.put(entry.key.data, entry.key.size);
+        rws.putUVar(entry.seqNum);
+        put_split_key(rws, entry.keyPrefix, entry.keySuffix,
+                      prefix_len, entry.keySize());
         if (entry.meta.size) rws.put(entry.meta.data, entry.meta.size);
         if (entry.value.size) rws.put(entry.value.data, entry.value.size);
     }
@@ -241,6 +341,9 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
     binary.swap(new_binary);
     numBinaryKeys = num_keys;
     largeNode = large_node;
+    commonPrefix.set(prefix_len,
+                     binary.data() + key_offsets_start - prefix_len);
+    keyOffsetsStart = key_offsets_start;
     dirtyMap.clear();
 
     encoded_out.referTo(SizedBuf(binary.size(), binary.data()));
@@ -279,12 +382,18 @@ PackedBtreeStatus PackedBtreeNode::decode(const SizedBuf& encoded) {
     // Undefined flags are ignored.
     bool large_node = (rws.getU24(s) & FLAG_LARGE_NODE);
 
-    // Individual offsets and keys are not verified here, for performance.
-    // Only the key offset array should fit in the node, so that reading
-    // an offset is always safe.
     size_t num_keys = rws.getU16(s);
     assert(s && rws.pos() == HEADER_SIZE);
-    if (HEADER_SIZE + num_keys * (large_node ? 4 : 2) > size) {
+
+    // Individual offsets and keys are not verified here, for performance.
+    // Only the common prefix and key offset array should fit in the node,
+    // so that reading them is always safe.
+    uint64_t prefix_len = rws.getUVar(s);
+    if (!s || prefix_len > size - rws.pos()) {
+        return PackedBtreeStatus::CORRUPTED_NODE;
+    }
+    size_t key_offsets_start = rws.pos() + prefix_len;
+    if (key_offsets_start + num_keys * (large_node ? 4 : 2) > size) {
         return PackedBtreeStatus::CORRUPTED_NODE;
     }
 
@@ -293,11 +402,15 @@ PackedBtreeStatus PackedBtreeNode::decode(const SizedBuf& encoded) {
     binary.swap(new_binary);
     numBinaryKeys = num_keys;
     largeNode = large_node;
+    commonPrefix.set(prefix_len,
+                     binary.data() + key_offsets_start - prefix_len);
+    keyOffsetsStart = key_offsets_start;
     dirtyMap.clear();
     return PackedBtreeStatus::OK;
 }
 
 PackedBtreeStatus PackedBtreeNode::insert(const SizedBuf& key,
+                                          uint64_t seq_num,
                                           const SizedBuf& meta,
                                           const SizedBuf& value)
 {
@@ -313,18 +426,17 @@ PackedBtreeStatus PackedBtreeNode::insert(const SizedBuf& key,
     // May overwrite a tombstone.
     DirtyEntry& entry = dirtyMap[std::string(to_view(key))];
     entry.removed = false;
+    entry.seqNum = seq_num;
     entry.meta.assign(to_view(meta));
     entry.value.assign(to_view(value));
     return PackedBtreeStatus::OK;
 }
 
 PackedBtreeStatus PackedBtreeNode::update(const SizedBuf& key,
+                                          uint64_t seq_num,
                                           const SizedBuf* meta,
                                           const SizedBuf* value)
 {
-    if (!meta && !value) {
-        return PackedBtreeStatus::INVALID_PARAMETERS;
-    }
     if (meta && meta->size > MAX_META_SIZE) {
         return PackedBtreeStatus::INVALID_PARAMETERS;
     }
@@ -344,6 +456,7 @@ PackedBtreeStatus PackedBtreeNode::update(const SizedBuf& key,
                                  std::move(new_entry)).first;
     }
 
+    entry->second.seqNum = seq_num;
     if (meta) entry->second.meta.assign(to_view(*meta));
     if (value) entry->second.value.assign(to_view(*value));
     return PackedBtreeStatus::OK;
@@ -360,6 +473,7 @@ PackedBtreeStatus PackedBtreeNode::remove(const SizedBuf& key) {
         // Leave a tombstone to hide the one in `binary`.
         DirtyEntry& entry = dirtyMap[std::string(to_view(key))];
         entry.removed = true;
+        entry.seqNum = 0;
         entry.meta.clear();
         entry.value.clear();
     } else {
@@ -370,6 +484,7 @@ PackedBtreeStatus PackedBtreeNode::remove(const SizedBuf& key) {
 }
 
 PackedBtreeStatus PackedBtreeNode::get(const SizedBuf& key,
+                                       uint64_t* seq_num_out,
                                        SizedBuf* meta_out,
                                        SizedBuf* value_out) const
 {
@@ -377,6 +492,7 @@ PackedBtreeStatus PackedBtreeNode::get(const SizedBuf& key,
     if (!findLive(key, entry)) {
         return PackedBtreeStatus::KEY_NOT_FOUND;
     }
+    if (seq_num_out) *seq_num_out = entry.seqNum;
     if (meta_out) meta_out->referTo(entry.meta);
     if (value_out) value_out->referTo(entry.value);
     return PackedBtreeStatus::OK;
