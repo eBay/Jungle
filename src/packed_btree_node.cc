@@ -34,6 +34,8 @@ static const size_t CRC_OFFSET = 4;
 // CRC covers everything after the magic number and CRC itself.
 static const size_t CRC_COVERAGE_START = 8;
 
+static const size_t NODE_LENGTH_OFFSET = 14;
+
 // Key length (2 bytes) + meta length (2 bytes).
 static const size_t ENTRY_FIXED_SIZE = 4;
 
@@ -149,6 +151,7 @@ static bool parse_entry(RwSerializer& rws,
 PackedBtreeNode::PackedBtreeNode()
     : numBinaryKeys(0)
     , largeNode(false)
+    , height(DEFAULT_HEIGHT)
     , keyOffsetsStart(HEADER_SIZE)
     {}
 
@@ -297,7 +300,9 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
     rws.put(NODE_MAGIC, sizeof(NODE_MAGIC));
     rws.putU32(0);
     rws.putU8(FORMAT_VERSION);
-    rws.putU24(large_node ? FLAG_LARGE_NODE : 0);
+    rws.putU8(height);
+    rws.putU32(large_node ? FLAG_LARGE_NODE : 0);
+    rws.putU32(total_size);
     rws.putU16(num_keys);
     rws.putUVar(prefix_len);
     if (num_keys) {
@@ -352,21 +357,26 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
 
 PackedBtreeStatus PackedBtreeNode::decode(const SizedBuf& encoded) {
     const uint8_t* src = static_cast<const uint8_t*>(encoded.data);
-    size_t size = encoded.size;
+    if (!src || encoded.size < HEADER_SIZE) {
+        return PackedBtreeStatus::CORRUPTED_NODE;
+    }
 
-    if (!src || size < HEADER_SIZE) {
+    if (memcmp(src, NODE_MAGIC, sizeof(NODE_MAGIC)) != 0) {
+        return PackedBtreeStatus::INVALID_MAGIC;
+    }
+
+    // The given binary can be bigger than the node, so read the node length
+    // first, to know the range to verify and keep.
+    Status s;
+    RwSerializer header(const_cast<uint8_t*>(src), HEADER_SIZE);
+    header.pos(NODE_LENGTH_OFFSET);
+    size_t size = header.getU32(s);
+    if (size < HEADER_SIZE || size > encoded.size) {
         return PackedBtreeStatus::CORRUPTED_NODE;
     }
 
     RwSerializer rws(const_cast<uint8_t*>(src), size);
-    Status s;
-
-    uint8_t magic[sizeof(NODE_MAGIC)];
-    rws.get(magic, sizeof(magic));
-    if (memcmp(magic, NODE_MAGIC, sizeof(NODE_MAGIC)) != 0) {
-        return PackedBtreeStatus::INVALID_MAGIC;
-    }
-
+    rws.pos(CRC_OFFSET);
     uint32_t crc = rws.getU32(s);
     uint32_t crc_chk = crc32_8(src + CRC_COVERAGE_START,
                                size - CRC_COVERAGE_START,
@@ -379,8 +389,16 @@ PackedBtreeStatus PackedBtreeNode::decode(const SizedBuf& encoded) {
         return PackedBtreeStatus::UNSUPPORTED_VERSION;
     }
 
+    uint8_t node_height = rws.getU8(s);
+    if (node_height == 0) {
+        return PackedBtreeStatus::CORRUPTED_NODE;
+    }
+
     // Undefined flags are ignored.
-    bool large_node = (rws.getU24(s) & FLAG_LARGE_NODE);
+    bool large_node = (rws.getU32(s) & FLAG_LARGE_NODE);
+
+    // Node length, already read above.
+    rws.getU32(s);
 
     size_t num_keys = rws.getU16(s);
     assert(s && rws.pos() == HEADER_SIZE);
@@ -402,10 +420,19 @@ PackedBtreeStatus PackedBtreeNode::decode(const SizedBuf& encoded) {
     binary.swap(new_binary);
     numBinaryKeys = num_keys;
     largeNode = large_node;
+    height = node_height;
     commonPrefix.set(prefix_len,
                      binary.data() + key_offsets_start - prefix_len);
     keyOffsetsStart = key_offsets_start;
     dirtyMap.clear();
+    return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtreeNode::setHeight(uint8_t new_height) {
+    if (new_height == 0) {
+        return PackedBtreeStatus::INVALID_PARAMETERS;
+    }
+    height = new_height;
     return PackedBtreeStatus::OK;
 }
 

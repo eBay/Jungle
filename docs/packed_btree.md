@@ -53,16 +53,20 @@ All integers are encoded in big endian.
 | Field | Size | Description |
 |---|---|---|
 | Magic number | 4 bytes | ASCII `PACK` (`0x50 0x41 0x43 0x4b`). |
-| CRC32 | 4 bytes | `crc32_8()` of the entire node, excluding the magic number and CRC32 itself (i.e., from offset 8 to the end). |
+| CRC32 | 4 bytes | `crc32_8()` of the entire node, excluding the magic number and CRC32 itself (i.e., from offset 8 to the end of the node). |
 | Format version | 1 byte | Currently `0`. |
-| Flags | 3 bytes | See [Flags](#flags). |
+| Height | 1 byte | Height of the node in the tree. `1` is the bottom-most, and also the default. `0` is invalid. |
+| Flags | 4 bytes | See [Flags](#flags). |
+| Node length | 4 bytes | Size of the entire node in bytes, including the header. |
 | Number of keys (`N`) | 2 bytes | |
 | Common prefix length (`P`) | UVar | Length of the longest common prefix of all keys in the node. |
 | Common prefix | `P` bytes | Omitted if `P` is 0. |
 | Key offsets | 2 bytes × `N`, or 4 bytes × `N` if `LARGE_NODE` | Offset of each tuple from the beginning of the node, in key order. |
 | Tuples | | `N` key-meta-value tuples, sorted by key. |
 
-The header (magic number through number of keys) is fixed 14 bytes (`HEADER_SIZE`). The common prefix comes right after the header, so that the header stays fixed-size.
+The header (magic number through number of keys) is fixed 20 bytes (`HEADER_SIZE`). The common prefix comes right after the header, so that the header stays fixed-size.
+
+Since the node length is in the header, a node is self-describing: a binary given to `decode()` can be bigger than the node (e.g., a speculative read of a fixed size, or nodes stored back-to-back), and only the node length is used.
 
 Each tuple (key length and key exclude the common prefix):
 
@@ -90,10 +94,12 @@ Example: a node with three keys, `ka` (sequence number 1, meta `m`, value `v`), 
 50 41 43 4b                    magic "PACK"
 xx xx xx xx                    CRC32
 00                             version
-00 00 00                       flags
+01                             height
+00 00 00 00                    flags
+00 00 01 5e                    node length: 350
 00 03                          number of keys
 01 01  6b                      common prefix: len 1, "k"
-00 17  00 22  00 29            key offsets: 23, 34, 41
+00 1d  00 28  00 2f            key offsets: 29, 40, 47
 00 01  00 01  01 01  01 01  61 6d 76
                                "ka": key len 1, meta len 1, value len 1, seq num 1,
                                      "a" "m" "v"
@@ -110,11 +116,11 @@ Since tuples are located through the key offset array, the format itself does no
 
 #### [Flags](#contents)
 
-Flags are a 3-byte big-endian integer.
+Flags are a 4-byte big-endian integer.
 
 | Bit | Name | Description |
 |---|---|---|
-| `0x000001` | `LARGE_NODE` | Key offsets are 4 bytes instead of 2 bytes. |
+| `0x00000001` | `LARGE_NODE` | Key offsets are 4 bytes instead of 2 bytes. |
 
 Undefined bits are written as zero, and ignored by the decoder.
 
@@ -136,9 +142,10 @@ How full a node should be before it is split is a decision for the tree layer, n
 
 #### [In-memory model](#contents)
 
-`PackedBtreeNode` keeps two things:
+`PackedBtreeNode` keeps the following:
 
 * **Binary**: the last encoded or decoded binary, as-is. It is never modified in place.
+* **Height**: set by `setHeight()` or `decode()`, and written by `encode()`.
 * **Dirty map**: keys modified after the last encode or decode, in a `std::map` sorted by key. Each entry holds its sequence number, meta, and value, or is a tombstone. Keys in the dirty map are full keys, since the common prefix of the next binary is not known until `encode()`.
 
 Modifications (insert, update, remove) only touch the dirty map. A lookup checks the dirty map first, and then binary-searches the binary through its key offset array. For the binary, a key not starting with its common prefix is not found without a search; otherwise the rest of the key is compared with the keys in tuples. `encode()` merges both into a new binary, which replaces the current binary, and clears the dirty map.
@@ -154,24 +161,26 @@ All APIs return `PackedBtreeStatus` ([packed_btree_status.h](../src/packed_btree
 | API | Description |
 |---|---|
 | `encode(encoded_out)` | Merge the binary and dirty map into a new binary. `encoded_out` refers to the new binary owned by the node, valid until the next `encode()` or `decode()`. Returns `NODE_SIZE_EXCEEDED` without changing anything if the result exceeds `MAX_NODE_SIZE` or `MAX_NUM_KEYS`. |
-| `decode(encoded)` | Verify the given binary (see [Decode](#decode)) and keep a copy of it as-is. The dirty map is cleared. Nothing is changed if verification fails. |
+| `decode(encoded)` | Verify the given binary (see [Decode](#decode)) and keep a copy of the node as-is. The binary can be bigger than the node; bytes after the node length are ignored. The dirty map is cleared. Nothing is changed if verification fails. |
 | `insert(key, seq_num, meta, value)` | Insert a new key. Returns `KEY_ALREADY_EXISTS` if the key exists. |
 | `update(key, seq_num, meta*, value*)` | Update an existing key. The sequence number is always replaced. For meta and value, `nullptr` keeps the current one; both being `nullptr` updates the sequence number only. Returns `KEY_NOT_FOUND` if the key does not exist. |
 | `remove(key)` | Remove an existing key. Returns `KEY_NOT_FOUND` if the key does not exist. |
 | `get(key, seq_num_out*, meta_out*, value_out*)` | Find a key. Returned meta and value refer to the memory owned by the node (zero-copy), valid until the next non-const call. Any output can be `nullptr`. |
+| `getHeight()` | Height of the node. `1` (`DEFAULT_HEIGHT`) for a new node, or the height of the last decoded binary. |
+| `setHeight(height)` | Set the height, written at the next `encode()`. Returns `INVALID_PARAMETERS` if it is 0. |
 
 Status codes:
 
 | Status | Meaning |
 |---|---|
 | `OK` | Succeeded. |
-| `INVALID_PARAMETERS` | Key or meta is too long. |
+| `INVALID_PARAMETERS` | Key or meta is too long, or height is 0. |
 | `KEY_NOT_FOUND` | The key does not exist. |
 | `KEY_ALREADY_EXISTS` | `insert()` on an existing key. |
 | `INVALID_MAGIC` | The magic number is not `PACK`. |
 | `CHECKSUM_ERROR` | CRC32 mismatch. |
 | `UNSUPPORTED_VERSION` | Unknown format version. |
-| `CORRUPTED_NODE` | Too small for the header, or the common prefix or key offset array does not fit in the node. |
+| `CORRUPTED_NODE` | Too small for the header, invalid node length, height is 0, or the common prefix or key offset array does not fit in the node. |
 | `NODE_SIZE_EXCEEDED` | The encoded node would exceed `MAX_NODE_SIZE` or `MAX_NUM_KEYS`. |
 
 #### [Encode](#contents)
@@ -190,10 +199,12 @@ The merged list refers to the memory of the old binary and dirty map, so they ar
 
 To keep decoding cheap, `decode()` checks only:
 
-* the node is at least `HEADER_SIZE`,
+* the binary is at least `HEADER_SIZE`,
 * the magic number,
-* CRC32,
-* the format version, and
+* the node length is at least `HEADER_SIZE`, and not bigger than the binary,
+* CRC32, within the node length,
+* the format version,
+* the height is not 0, and
 * whether the common prefix and key offset array fit in the node, so that reading the common prefix and any key offset is always safe.
 
 Individual key offsets, tuple bounds, and key order are *not* verified at decode time, since that would cost a full scan of the node. With a matching CRC32, a malformed node can only come from a buggy encoder. Each tuple is still bounds-checked when it is actually read (by binary search in `get()`, or by `encode()`), so a malformed node never causes out-of-bounds memory access. Such a malformed tuple triggers an assertion in debug builds.
@@ -212,7 +223,7 @@ Encoding and decoding use the existing `RwSerializer` ([internal_helper.h](../sr
 
 | API | Description |
 |---|---|
-| `putU24()` / `getU24()` | 3-byte big-endian integer, for flags. |
+| `putU24()` / `getU24()` | 3-byte big-endian integer. Not used by the node format at the moment. |
 | `putUVar()` / `getUVar()` | UVar, for common prefix length, value length, and sequence number. `getUVar()` returns `INVALID_RECORD` if the length byte is greater than 8. |
 | `estUVarSize()` | Encoded size of the given UVar. |
 
@@ -228,4 +239,4 @@ Keys, metas, and values are not copied out by `RwSerializer::get()`. Instead, th
 |---|---|
 | [src/packed_btree_node.h](../src/packed_btree_node.h), [src/packed_btree_node.cc](../src/packed_btree_node.cc) | `PackedBtreeNode`. |
 | [src/packed_btree_status.h](../src/packed_btree_status.h) | `PackedBtreeStatus`. |
-| [tests/unit/packed_btree_node_test.cc](../tests/unit/packed_btree_node_test.cc) | Unit tests: byte-level format, basic and random operations against a model, common prefix changes, corruption detection, small/large node transition, and limits. |
+| [tests/unit/packed_btree_node_test.cc](../tests/unit/packed_btree_node_test.cc) | Unit tests: byte-level format, basic and random operations against a model, common prefix changes, corruption detection, decoding from a bigger buffer, height, small/large node transition, and limits. |

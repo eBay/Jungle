@@ -40,7 +40,9 @@ namespace jungle {
  *   magic number "PACK"                4 bytes
  *   CRC32 (excluding magic and CRC)    4 bytes
  *   format version                     1 byte
- *   flags                              3 bytes
+ *   height (1 for the bottom-most)     1 byte
+ *   flags                              4 bytes
+ *   node length                        4 bytes
  *   number of keys (N)                 2 bytes
  *   common prefix length (P)           UVar
  *   common prefix                      P bytes
@@ -57,7 +59,7 @@ namespace jungle {
  * and each tuple stores only the rest of its key.
  *
  *   << Flags >>
- *   0x000001   LARGE_NODE: key offsets are 4 bytes instead of 2 bytes.
+ *   0x00000001 LARGE_NODE: key offsets are 4 bytes instead of 2 bytes.
  *              Set only if the node does not fit in `MAX_SMALL_NODE_SIZE`
  *              with 2-byte key offsets.
  *
@@ -66,7 +68,8 @@ namespace jungle {
 class PackedBtreeNode {
 public:
     static const uint8_t FORMAT_VERSION = 0;
-    static const size_t HEADER_SIZE = 14;
+    static const size_t HEADER_SIZE = 20;
+    static const uint8_t DEFAULT_HEIGHT = 1;
     static const uint32_t FLAG_LARGE_NODE = 0x1;
     // Max node size with 2-byte key offsets.
     static const size_t MAX_SMALL_NODE_SIZE = 65536;
@@ -97,9 +100,23 @@ public:
      * Individual key offsets and keys are not verified.
      * The dirty map is cleared.
      *
+     * The given binary can be bigger than the node; only the node length
+     * in the header is used.
+     *
      * If verification fails, nothing is changed.
      */
     PackedBtreeStatus decode(const SizedBuf& encoded);
+
+    /**
+     * Height of this node in the tree. 1 is the bottom-most.
+     */
+    uint8_t getHeight() const { return height; }
+
+    /**
+     * Set the height of this node, applied at the next `encode()`.
+     * Returns `INVALID_PARAMETERS` if it is 0.
+     */
+    PackedBtreeStatus setHeight(uint8_t new_height);
 
     /**
      * Insert a new key. Returns `KEY_ALREADY_EXISTS` if the key exists.
@@ -179,6 +196,9 @@ private:
 
     // True if `binary` is LARGE_NODE.
     bool largeNode;
+
+    // Height of this node, 1 for the bottom-most.
+    uint8_t height;
 
     // Common prefix of the keys in `binary`, referring to its memory.
     SizedBuf commonPrefix;

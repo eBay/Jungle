@@ -52,7 +52,15 @@ static std::string to_str(const SizedBuf& buf) {
 
 static uint32_t get_flags(const SizedBuf& encoded) {
     const uint8_t* ptr = (const uint8_t*)encoded.data;
-    return (ptr[9] << 16) | (ptr[10] << 8) | ptr[11];
+    return ((uint32_t)ptr[10] << 24) | (ptr[11] << 16) |
+           (ptr[12] << 8) | ptr[13];
+}
+
+static void set_u32(std::string& bin, size_t pos, uint32_t val) {
+    bin[pos    ] = (val >> 24) & 0xff;
+    bin[pos + 1] = (val >> 16) & 0xff;
+    bin[pos + 2] = (val >>  8) & 0xff;
+    bin[pos + 3] = (val      ) & 0xff;
 }
 
 static std::string get_common_prefix(const SizedBuf& encoded) {
@@ -181,10 +189,15 @@ int empty_node_test() {
 
     const uint8_t* ptr = (const uint8_t*)encoded.data;
     CHK_Z(memcmp(ptr, "PACK", 4));
-    // Version, flags, number of keys, and common prefix length.
-    for (size_t ii = 8; ii < PackedBtreeNode::HEADER_SIZE + 1; ++ii) {
-        CHK_EQ(0, (int)ptr[ii]);
-    }
+    std::vector<uint8_t> expected = {
+        0,                      // Version.
+        1,                      // Height.
+        0, 0, 0, 0,             // Flags.
+        0, 0, 0, 21,            // Node length.
+        0, 0,                   // Number of keys.
+        0,                      // Common prefix length.
+    };
+    CHK_Z(memcmp(expected.data(), ptr + 8, expected.size()));
 
     PackedBtreeNode node2;
     CHK_Z(node2.decode(encoded));
@@ -208,10 +221,12 @@ int encoded_format_test() {
         'P', 'A', 'C', 'K',
         0, 0, 0, 0,             // CRC, filled below.
         0,                      // Version.
-        0, 0, 0,                // Flags.
+        1,                      // Height.
+        0, 0, 0, 0,             // Flags.
+        0, 0, 0, 0,             // Node length, filled below.
         0, 3,                   // Number of keys.
         0x01, 0x01, 'k',        // Common prefix "k".
-        0, 23, 0, 34, 0, 41,    // Key offsets.
+        0, 29, 0, 40, 0, 47,    // Key offsets.
         // "ka": key len 1, meta len 1, value len 1, seq num 1.
         0, 1, 0, 1, 0x01, 0x01, 0x01, 0x01, 'a', 'm', 'v',
         // "kb": key len 1, meta len 0, empty value, seq num 0.
@@ -220,6 +235,11 @@ int encoded_format_test() {
         0, 1, 0, 0, 0x02, 0x01, 0x23, 0x03, 0x01, 0x23, 0x45, 'c',
     };
     expected.insert(expected.end(), value_0x123.begin(), value_0x123.end());
+
+    size_t node_len = expected.size();
+    CHK_EQ((size_t)0x15e, node_len);
+    expected[16] = (node_len >> 8) & 0xff;
+    expected[17] = (node_len     ) & 0xff;
 
     uint32_t crc = crc32_8(expected.data() + 8, expected.size() - 8, 0);
     expected[4] = (crc >> 24) & 0xff;
@@ -535,19 +555,31 @@ int corruption_test() {
         CHK_EQ(PackedBtreeStatus::INVALID_MAGIC,
                node2.decode(SizedBuf(bin)).getValue());
     }
-    {   // Any flipped byte after the magic should be caught by CRC.
+    {   // Any flipped byte after the magic should be caught by CRC,
+        // except for the node length (offset 14-17), which is checked
+        // against the buffer size before CRC.
         for (size_t ii = 4; ii < original.size(); ++ii) {
             std::string bin = original;
             bin[ii] ^= 0x01;
-            CHK_EQ(PackedBtreeStatus::CHECKSUM_ERROR,
-                   node2.decode(SizedBuf(bin)).getValue());
+            PackedBtreeStatus s = node2.decode(SizedBuf(bin));
+            if (ii >= 14 && ii < 18) {
+                CHK_NEQ(PackedBtreeStatus::OK, s.getValue());
+            } else {
+                CHK_EQ(PackedBtreeStatus::CHECKSUM_ERROR, s.getValue());
+            }
         }
     }
     {   // Truncated.
         std::string bin = original.substr(0, original.size() - 1);
-        CHK_EQ(PackedBtreeStatus::CHECKSUM_ERROR,
+        CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
                node2.decode(SizedBuf(bin)).getValue());
         bin = original.substr(0, PackedBtreeNode::HEADER_SIZE - 1);
+        CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
+               node2.decode(SizedBuf(bin)).getValue());
+    }
+    {   // Node length smaller than the header.
+        std::string bin = original;
+        set_u32(bin, 14, PackedBtreeNode::HEADER_SIZE - 1);
         CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
                node2.decode(SizedBuf(bin)).getValue());
     }
@@ -566,20 +598,27 @@ int corruption_test() {
         CHK_EQ(PackedBtreeStatus::UNSUPPORTED_VERSION,
                node2.decode(SizedBuf(bin)).getValue());
     }
+    {   // Zero height with valid CRC.
+        std::string bin = original;
+        bin[9] = 0;
+        fix_crc(bin);
+        CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
+               node2.decode(SizedBuf(bin)).getValue());
+    }
     {   // Too many keys with valid CRC.
         std::string bin = original;
-        bin[12] = (char)0xff;
+        bin[18] = (char)0xff;
         fix_crc(bin);
         CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
                node2.decode(SizedBuf(bin)).getValue());
     }
 
-    // Common prefix "key0000000" is at offset 14: 0x01 0x0a "key0000000".
+    // Common prefix "key0000000" is at offset 20: 0x01 0x0a "key0000000".
     CHK_EQ(std::string("key0000000"),
            get_common_prefix(SizedBuf(original)));
     {   // Invalid common prefix length with valid CRC.
         std::string bin = original;
-        bin[14] = 9;
+        bin[20] = 9;
         fix_crc(bin);
         CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
                node2.decode(SizedBuf(bin)).getValue());
@@ -587,14 +626,14 @@ int corruption_test() {
     {   // Common prefix exceeding the node with valid CRC.
         CHK_GT(256, (int)original.size());
         std::string bin = original;
-        bin[15] = (char)(original.size() - 15);
+        bin[21] = (char)(original.size() - 21);
         fix_crc(bin);
         CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
                node2.decode(SizedBuf(bin)).getValue());
     }
     {   // Common prefix fits, but key offsets do not, with valid CRC.
         std::string bin = original;
-        bin[15] = (char)(original.size() - 16);
+        bin[21] = (char)(original.size() - 22);
         fix_crc(bin);
         CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
                node2.decode(SizedBuf(bin)).getValue());
@@ -611,6 +650,83 @@ int corruption_test() {
     return 0;
 }
 
+int bigger_buffer_test() {
+    PackedBtreeNode node;
+    CHK_Z(node.insert(SizedBuf("k1"), 1, SizedBuf("m1"), SizedBuf("v1")));
+    CHK_Z(node.insert(SizedBuf("k2"), 2, SizedBuf("m2"), SizedBuf("v2")));
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+    const std::string original = to_str(encoded);
+
+    // Trailing bytes after the node are not part of the node.
+    std::string bin = original + std::string(100, 'x');
+    PackedBtreeNode node2;
+    CHK_Z(node2.decode(SizedBuf(bin)));
+    uint64_t seq_num_out = 0;
+    SizedBuf meta_out, value_out;
+    CHK_Z(node2.get(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
+    CHK_EQ((uint64_t)2, seq_num_out);
+    CHK_EQ(std::string("m2"), to_str(meta_out));
+    CHK_EQ(std::string("v2"), to_str(value_out));
+
+    // Only the node is kept, so re-encoding gives the same binary.
+    CHK_Z(node2.encode(encoded));
+    CHK_EQ(original, to_str(encoded));
+
+    // Two nodes back-to-back, located by the node length.
+    PackedBtreeNode node3;
+    CHK_Z(node3.insert(SizedBuf("k3"), 3, SizedBuf(), SizedBuf()));
+    CHK_Z(node3.encode(encoded));
+    bin = original + to_str(encoded);
+    CHK_Z(node2.decode(SizedBuf(bin)));
+    CHK_Z(node2.get(SizedBuf("k1"), nullptr, nullptr, nullptr));
+    SizedBuf second(bin.size() - original.size(),
+                    (void*)(bin.data() + original.size()));
+    CHK_Z(node2.decode(second));
+    CHK_Z(node2.get(SizedBuf("k3"), nullptr, nullptr, nullptr));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node2.get(SizedBuf("k1"), nullptr, nullptr, nullptr).getValue());
+    return 0;
+}
+
+int height_test() {
+    PackedBtreeNode node;
+    CHK_EQ(1, (int)node.getHeight());
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+    CHK_EQ(1, (int)((const uint8_t*)encoded.data)[9]);
+
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS,
+           node.setHeight(0).getValue());
+    CHK_EQ(1, (int)node.getHeight());
+
+    CHK_Z(node.insert(SizedBuf("k"), 1, SizedBuf(), SizedBuf()));
+    CHK_Z(node.setHeight(3));
+    CHK_EQ(3, (int)node.getHeight());
+    CHK_Z(node.encode(encoded));
+    CHK_EQ(3, (int)((const uint8_t*)encoded.data)[9]);
+    const std::string height3 = to_str(encoded);
+
+    PackedBtreeNode node2;
+    CHK_Z(node2.decode(SizedBuf(height3)));
+    CHK_EQ(3, (int)node2.getHeight());
+    CHK_Z(node2.get(SizedBuf("k"), nullptr, nullptr, nullptr));
+
+    // Failed decode does not change the height.
+    std::string bin = height3;
+    bin[0] = 'X';
+    CHK_EQ(PackedBtreeStatus::INVALID_MAGIC,
+           node2.decode(SizedBuf(bin)).getValue());
+    CHK_EQ(3, (int)node2.getHeight());
+
+    // Decoding another node replaces the height.
+    PackedBtreeNode node3;
+    CHK_Z(node3.encode(encoded));
+    CHK_Z(node2.decode(encoded));
+    CHK_EQ(1, (int)node2.getHeight());
+    return 0;
+}
+
 int node_size_limit_test() {
     PackedBtreeNode node;
     std::string big_key(PackedBtreeNode::MAX_KEY_SIZE + 1, 'k');
@@ -624,9 +740,9 @@ int node_size_limit_test() {
 
     // A single entry that exactly fills the small node. The key is entirely
     // the common prefix, so the tuple has an empty key:
-    //   header 14 + common prefix 3 + offset 2 + lengths 4 + value len 3 +
+    //   header 20 + common prefix 3 + offset 2 + lengths 4 + value len 3 +
     //   seq num 1.
-    size_t value_len = PackedBtreeNode::MAX_SMALL_NODE_SIZE - 27;
+    size_t value_len = PackedBtreeNode::MAX_SMALL_NODE_SIZE - 33;
     std::string value(value_len, 'v');
     CHK_Z(node.insert(SizedBuf("k"), 0, SizedBuf(), SizedBuf(value)));
     SizedBuf encoded;
@@ -645,16 +761,16 @@ int node_size_limit_test() {
     CHK_Z(node2.insert(SizedBuf(), 0, SizedBuf("m"), SizedBuf()));
     CHK_Z(node2.encode(encoded));
     // Now the common prefix is empty:
-    //   header 14 + common prefix 1 + offsets 4 * 2 +
+    //   header 20 + common prefix 1 + offsets 4 * 2 +
     //   entries (8 + 1 + value_len) + (4 + 1 + 1 + 1).
     CHK_EQ(PackedBtreeNode::MAX_SMALL_NODE_SIZE + 12, (size_t)encoded.size);
     CHK_EQ(PackedBtreeNode::FLAG_LARGE_NODE, get_flags(encoded));
     const uint8_t* ptr = (const uint8_t*)encoded.data;
     // The first key offset is right after the 4-byte key offsets.
-    CHK_EQ(0, (int)ptr[15]);
-    CHK_EQ(0, (int)ptr[16]);
-    CHK_EQ(0, (int)ptr[17]);
-    CHK_EQ(23, (int)ptr[18]);
+    CHK_EQ(0, (int)ptr[21]);
+    CHK_EQ(0, (int)ptr[22]);
+    CHK_EQ(0, (int)ptr[23]);
+    CHK_EQ(29, (int)ptr[24]);
 
     PackedBtreeNode node3;
     CHK_Z(node3.decode(encoded));
@@ -719,6 +835,8 @@ int main(int argc, char** argv) {
     ts.doTest("random ops short keys test", random_ops_short_keys_test);
     ts.doTest("common prefix test", common_prefix_test);
     ts.doTest("corruption test", corruption_test);
+    ts.doTest("bigger buffer test", bigger_buffer_test);
+    ts.doTest("height test", height_test);
     ts.doTest("node size limit test", node_size_limit_test);
     ts.doTest("max num keys test", max_num_keys_test);
 
