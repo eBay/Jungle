@@ -643,6 +643,103 @@ int itr_seq_out_of_range_snapshot() {
     return 0;
 }
 
+/** Verify exact sequence lookups across log rotation, flush, compaction, and reopen. */
+int seq_point_lookup_after_flush() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename)
+
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config)
+    config.maxEntriesInLogFile = 2;
+    config.numL0Partitions = 1;
+    config.purgeDeletedDocImmediately = false;
+
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+
+    const jungle::SizedBuf key("primary"), deleted_key("deleted"),
+        first("first"), second("second"), metadata("metadata");
+    jungle::Record write;
+    write.kv = jungle::KV(key, first);
+    write.meta = metadata;
+    write.seqNum = 1;
+    CHK_Z(db->setRecord(write));
+    CHK_Z(db->delSN(3, deleted_key));
+
+    /** Check that both APIs return the exact sequence's owned bytes. */
+    auto verify_record = [&](jungle::DB* view, uint64_t seq,
+                             const jungle::SizedBuf& value) -> int {
+        jungle::Record record;
+        jungle::Record::Holder record_holder(record);
+        CHK_Z(view->getRecord(seq, record));
+        CHK_EQ(seq, record.seqNum);
+        CHK_EQ(key, record.kv.key);
+        CHK_EQ(value, record.kv.value);
+        CHK_EQ(metadata, record.meta);
+
+        jungle::KV kv;
+        jungle::KV::Holder kv_holder(kv);
+        CHK_Z(view->getSN(seq, kv));
+        CHK_EQ(key, kv.key);
+        CHK_EQ(value, kv.value);
+        return 0;
+    };
+
+    CHK_Z(verify_record(db, 1, first));
+    jungle::DB* log_snapshot = nullptr;
+    CHK_Z(db->openSnapshot(&log_snapshot));
+    for (uint64_t seq = 4; seq < 16; ++seq) {
+        const std::string other = "other-" + std::to_string(seq);
+        CHK_Z(db->setSN(seq, jungle::KV(jungle::SizedBuf(other), first)));
+    }
+    CHK_Z(db->sync());
+    CHK_Z(db->flushLogs());
+    CHK_Z(verify_record(db, 1, first));
+    CHK_Z(verify_record(log_snapshot, 1, first));
+
+    {
+        jungle::Record record;
+        jungle::Record::Holder record_holder(record);
+        CHK_NOT(db->getRecord(2, record));
+        CHK_Z(db->getRecord(3, record));
+        CHK_EQ(3, record.seqNum);
+        CHK_EQ(deleted_key, record.kv.key);
+        CHK_EQ(jungle::Record::DELETION, record.type);
+
+        jungle::KV kv;
+        jungle::KV::Holder kv_holder(kv);
+        CHK_EQ(jungle::Status::NOT_KV_PAIR, db->getSN(3, kv).getValue());
+    }
+
+    jungle::DB* table_snapshot = nullptr;
+    CHK_Z(db->openSnapshot(&table_snapshot));
+    write.kv.value = second;
+    write.seqNum = 20;
+    CHK_Z(db->setRecord(write));
+    {
+        jungle::Record record;
+        jungle::Record::Holder record_holder(record);
+        CHK_NOT(table_snapshot->getRecord(20, record));
+    }
+    CHK_Z(db->sync());
+    CHK_Z(db->flushLogs());
+    CHK_Z(db->compactL0(jungle::CompactOptions(), 0));
+    CHK_Z(verify_record(db, 20, second));
+    CHK_Z(verify_record(log_snapshot, 1, first));
+    CHK_Z(verify_record(table_snapshot, 1, first));
+
+    CHK_Z(jungle::DB::close(table_snapshot));
+    CHK_Z(jungle::DB::close(log_snapshot));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(verify_record(db, 20, second));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+/** Run the sequence iterator and point lookup regression suite. */
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
@@ -657,6 +754,7 @@ int main(int argc, char** argv) {
     ts.doTest("seq itr min max test", itr_seq_min_max_logs);
     ts.doTest("seq itr out of range table test", itr_seq_out_of_range_table);
     ts.doTest("seq itr out of range snapshot test", itr_seq_out_of_range_snapshot);
+    ts.doTest("seq point lookup after flush", seq_point_lookup_after_flush);
 
     return 0;
 }

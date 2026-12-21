@@ -233,7 +233,9 @@ public:
 
     /**
      * Get the key-value pair corresponding to the given sequence number.
-     * Only key-value pairs in log section will be visible.
+     * Searches the log and, when enabled, table sequence indexes. A snapshot
+     * handle searches its captured image. Returns NOT_KV_PAIR for a retained
+     * deletion or marker. Compaction can discard superseded records.
      *
      * User is responsible for freeing the memory of `kv_out`,
      * by using `KV::free()` or `KV::Holder`.
@@ -246,8 +248,10 @@ public:
     Status getSN(const uint64_t seq_num, KV& kv_out);
 
     /**
-     * Get the record corresponding to the given sequence number.
-     * Only key-value pairs in log section will be visible.
+     * Get the retained physical record corresponding to the given sequence
+     * number. Searches the log and, when enabled, table sequence indexes.
+     * A snapshot handle searches its captured image. Compaction can discard
+     * superseded records, so a sequence number alone does not retain history.
      *
      * User is responsible for freeing the memory of `rec_out`,
      * by using `Record::free()` or `Record::Holder`.

@@ -678,7 +678,7 @@ public:
      * [EXPERIMENTAL]
      * If `false`, both disk size and operation costs will be reduced,
      * but sequence iterator will not be available. It is `true` by default.
-     * Other APIs such as `getSN`, `getRecord`, `setSN`, etc. will still be usable.
+     * `getSN` and `getRecord` still search the log section. `setSN` is unaffected.
      *
      * A DB instance with `useSequenceIndex = true` can be opened with
      * `useSequenceIndex = false` without any issues.

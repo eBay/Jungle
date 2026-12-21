@@ -78,12 +78,23 @@ int disabling_seq_index_basic_test() {
     // In-memory.
     verify_point_get();
     verify_itr_get();
+    {
+        jungle::KV kv;
+        jungle::KV::Holder holder(kv);
+        CHK_Z(db->getSN(1, kv));
+    }
 
     // Flush into table.
     CHK_Z(db->sync());
     CHK_Z(db->flushLogs());
     verify_point_get();
     verify_itr_get();
+    {
+        jungle::KV kv;
+        jungle::KV::Holder holder(kv);
+        // Log lookup remains available without a table sequence index.
+        CHK_NOT(db->getSN(1, kv));
+    }
 
     // Flush in to L1.
     for (size_t ii = 0; ii < config.numL0Partitions; ++ii) {

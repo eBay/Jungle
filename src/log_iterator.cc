@@ -84,19 +84,20 @@ Status LogMgr::Iterator::initInternal(DB* snap_handle,
                                       const SizedBuf& end_key,
                                       LogMgr::Iterator::Type _type)
 {
-    // Save current seq number status.
     Status s;
-    s = log_mgr->getAvailSeqRange(minSeqSnap, maxSeqSnap);
-    // No log yet.
-    if (!s) return s;
-
-    if (snap_handle) {
+    const bool pinned_sequence_range = snap_handle && _type == BY_SEQ;
+    if (pinned_sequence_range) {
+        // A later flush or rotation can move the live log range beyond the
+        // record being looked up. Use the snapshot's captured log interval.
         assert(snap_handle->sn);
-        if (maxSeqSnap > snap_handle->sn->chkNum) {
-            maxSeqSnap = snap_handle->sn->chkNum;
-        }
-        if (minSeqSnap > snap_handle->sn->lastFlush) {
-            minSeqSnap = snap_handle->sn->lastFlush;
+        minSeqSnap = snap_handle->sn->lastFlush ? snap_handle->sn->lastFlush + 1 : 0;
+        maxSeqSnap = snap_handle->sn->chkNum;
+    } else {
+        EP( log_mgr->getAvailSeqRange(minSeqSnap, maxSeqSnap) );
+        if (snap_handle) {
+            assert(snap_handle->sn);
+            maxSeqSnap = std::min(maxSeqSnap, snap_handle->sn->chkNum);
+            minSeqSnap = std::min(minSeqSnap, snap_handle->sn->lastFlush);
         }
     }
     if (valid_number(min_seq) && minSeqSnap < min_seq) minSeqSnap = min_seq;
@@ -107,7 +108,7 @@ Status LogMgr::Iterator::initInternal(DB* snap_handle,
     //   fetching `visibleSeqBarrier` should be done AFTER
     //   fetching max seq number (`getAvailSeqRange` above).
     uint64_t visible_seq_barrier = log_mgr->getVisibleSeqBarrier();
-    if ( visible_seq_barrier &&
+    if ( !pinned_sequence_range && visible_seq_barrier &&
          maxSeqSnap > visible_seq_barrier ) {
         maxSeqSnap = visible_seq_barrier;
     }
@@ -140,7 +141,9 @@ Status LogMgr::Iterator::initInternal(DB* snap_handle,
                 }
                 l_info->grab(true);
             }
-            addLogFileItr(l_info, lMgr->getDbConfig()->logSectionOnly);
+            // The captured range already excludes the writes that were
+            // flushed at capture. Keep any logs flushed after capture visible.
+            addLogFileItr(l_info, pinned_sequence_range);
         }
         snapLogList = snap_handle->sn->logList;
     }

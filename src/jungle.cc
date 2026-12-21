@@ -678,13 +678,11 @@ Status DB::get(const SizedBuf& key, SizedBuf& value_out) {
     return s;
 }
 
+/** Read the exact sequence and transfer the record's owned key and value to the caller. */
 Status DB::getSN(const uint64_t seq_num, KV& kv_out) {
-    Status s;
-    EP( p->checkHandleValidity() );
-
     Record rec;
     Record::Holder h_rec(rec);
-    s = p->logMgr->getSN(seq_num, rec);
+    Status s = getRecord(seq_num, rec);
     if (!s) return s;
     if (!rec.isIns()) {
         return Status::NOT_KV_PAIR;
@@ -693,16 +691,50 @@ Status DB::getSN(const uint64_t seq_num, KV& kv_out) {
     return s;
 }
 
+/** Resolve one physical sequence, using the captured log and tables on a snapshot handle. */
 Status DB::getRecord(const uint64_t seq_num, Record& rec_out) {
     Status s;
     EP( p->checkHandleValidity() );
+    if (!seq_num || !valid_number(seq_num)) return Status::INVALID_SEQNUM;
 
+    if (sn) {
+        if (seq_num > sn->chkNum) return Status::KEY_NOT_FOUND;
+
+        LogMgr::Iterator log_itr;
+        s = log_itr.initSN(this, p->logMgr, seq_num, seq_num);
+        if (s) {
+            Record rec;
+            s = log_itr.get(rec);
+            if (s) {
+                rec.copyTo(rec_out);
+                return s;
+            }
+        }
+    } else {
+        s = p->logMgr->getSN(seq_num, rec_out);
+        if (s) return s;
+    }
+
+    // A flush can either purge the record from an existing log or remove
+    // the log file from the manifest after publishing the table records.
+    if (p->dbConfig.logSectionOnly || !p->dbConfig.useSequenceIndex ||
+        (s != Status::LOG_FILE_NOT_FOUND && s != Status::LOG_NOT_EXIST &&
+         s != Status::ALREADY_PURGED && s != Status::SEQNUM_NOT_FOUND &&
+         s != Status::KEY_NOT_FOUND && s != Status::OUT_OF_RANGE)) {
+        return s;
+    }
+
+    TableMgr::Iterator table_itr;
+    const Status table_status = table_itr.initSN(sn ? this : nullptr,
+                                                p->tableMgr, seq_num, seq_num);
+    if (table_status == Status::OUT_OF_RANGE) return s;
+    if (!table_status.ok()) return table_status;
+
+    // The iterator owns the record. Copy the bytes before releasing its readers.
     Record rec;
-    Record::Holder h_rec(rec);
-    s = p->logMgr->getSN(seq_num, rec);
-    if (!s) return s;
-    rec.moveTo(rec_out);
-    return s;
+    EP( table_itr.get(rec) );
+    rec.copyTo(rec_out);
+    return Status();
 }
 
 Status DB::getRecordByKey(const SizedBuf& key,
