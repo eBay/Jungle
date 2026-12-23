@@ -163,26 +163,26 @@ SimpleLoggerMgr::TimeInfo::TimeInfo(std::chrono::system_clock::time_point now) {
 
 
 SimpleLoggerMgr* SimpleLoggerMgr::init() {
-    SimpleLoggerMgr* mgr = instance.load(SimpleLogger::MOR);
+    SimpleLoggerMgr* mgr = instance.load(std::memory_order_acquire);
     if (!mgr) {
         std::lock_guard<std::mutex> l(instance_lock);
-        mgr = instance.load(SimpleLogger::MOR);
+        mgr = instance.load(std::memory_order_relaxed);
         if (!mgr) {
             mgr = new SimpleLoggerMgr();
-            instance.store(mgr, SimpleLogger::MOR);
+            instance.store(mgr, std::memory_order_release);
         }
     }
     return mgr;
 }
 
 SimpleLoggerMgr* SimpleLoggerMgr::get() {
-    SimpleLoggerMgr* mgr = instance.load(SimpleLogger::MOR);
+    SimpleLoggerMgr* mgr = instance.load(std::memory_order_acquire);
     if (!mgr) return init();
     return mgr;
 }
 
 SimpleLoggerMgr* SimpleLoggerMgr::getWithoutInit() {
-    SimpleLoggerMgr* mgr = instance.load(SimpleLogger::MOR);
+    SimpleLoggerMgr* mgr = instance.load(std::memory_order_acquire);
     return mgr;
 }
 
@@ -192,7 +192,7 @@ void SimpleLoggerMgr::destroy() {
     if (mgr) {
         mgr->flushAllLoggers();
         delete mgr;
-        instance.store(nullptr, SimpleLogger::MOR);
+        instance.store(nullptr, std::memory_order_release);
     }
 }
 
