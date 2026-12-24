@@ -30,6 +30,7 @@ class SimpleLogger;
 
 namespace jungle {
 
+class DBMgr;
 class TableFile;
 class TableMgr;
 class TableWriterGroup;
@@ -184,7 +185,7 @@ public:
 
     ~TableWriterMgr();
 
-    Status init();
+    Status init(DBMgr* mgr = nullptr);
 
     Status shutdown();
 

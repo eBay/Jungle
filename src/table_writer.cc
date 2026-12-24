@@ -62,8 +62,10 @@ TableWriterMgr::~TableWriterMgr() {
     shutdown();
 }
 
-Status TableWriterMgr::init() {
-    DBMgr* mgr = DBMgr::getWithoutInit();
+Status TableWriterMgr::init(DBMgr* mgr) {
+    if (!mgr) {
+        mgr = DBMgr::getWithoutInit();
+    }
     assert(mgr);
 
     GlobalConfig* g_config = mgr->getGlobalConfig();

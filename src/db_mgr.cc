@@ -35,15 +35,14 @@ std::atomic<DBMgr *> DBMgr::instance(nullptr);
 std::mutex DBMgr::instanceLock;
 
 DBMgr* DBMgr::init(const GlobalConfig& config) {
-    DBMgr* mgr = instance.load(MOR);
+    DBMgr* mgr = instance.load(std::memory_order_acquire);
     if (!mgr) {
         std::lock_guard<std::mutex> l(instanceLock);
-        mgr = instance.load(MOR);
+        mgr = instance.load(std::memory_order_relaxed);
         if (!mgr) {
             mgr = new DBMgr();
-            instance.store(mgr, MOR);
-
             mgr->initInternal(config);
+            instance.store(mgr, std::memory_order_release);
         }
     }
     return mgr;
@@ -181,7 +180,7 @@ void DBMgr::initInternal(const GlobalConfig& config) {
     tpMgr.init(tp_opt);
     _log_info(myLog, "initiated async timer");
 
-    twMgr->init();
+    twMgr->init(this);
 }
 
 Status DBMgr::updateGlobalConfig(const GlobalConfig& new_config) {
@@ -195,7 +194,7 @@ Status DBMgr::updateGlobalConfig(const GlobalConfig& new_config) {
 }
 
 DBMgr* DBMgr::get() {
-    DBMgr* mgr = instance.load(MOR);
+    DBMgr* mgr = instance.load(std::memory_order_acquire);
     if (!mgr) {
         return init();
     }
@@ -203,7 +202,7 @@ DBMgr* DBMgr::get() {
 }
 
 DBMgr* DBMgr::getWithoutInit() {
-    DBMgr* mgr = instance.load(MOR);
+    DBMgr* mgr = instance.load(std::memory_order_acquire);
     return mgr;
 }
 
@@ -217,7 +216,7 @@ void DBMgr::destroy() {
         }
 
         delete mgr;
-        instance.store(nullptr, MOR);
+        instance.store(nullptr, std::memory_order_release);
     }
 }
 
