@@ -42,7 +42,7 @@ void WorkerBase::loop() {
     setThreadName("j_" + worker->workerName);
 
     DBMgr* dbm = DBMgr::getWithoutInit();
-    SimpleLogger* my_log = dbm->getLogger();
+    SimpleLogger* my_log = dbm ? dbm->getLogger() : nullptr;
 
     _log_info(my_log, "worker %s initiated", worker->workerName.c_str());
 
