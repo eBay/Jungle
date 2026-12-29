@@ -183,6 +183,83 @@ public:
      */
     uint64_t getLastSeqNum() const { return lastSeqNum; }
 
+    /**
+     * Iterator over the last commit of the store, in key order, on the
+     * key tree. Same as `PackedBtree::Iterator`: it is a snapshot of the
+     * last commit at `init()`, and uncommitted changes are never seen.
+     *
+     * The store should stay opened while the iterator is used, and the
+     * iterator should be closed before the store is closed.
+     *
+     * Same API and behavior as `TableFile::Iterator`. See
+     * `PackedBtree::Iterator` for details.
+     *
+     * Not thread-safe.
+     */
+    class Iterator {
+    public:
+        Iterator();
+        ~Iterator();
+
+        enum SeekOption {
+            GREATER = 0,
+            SMALLER = 1,
+        };
+
+        /**
+         * Initialize the iterator over the keys in [`start_key`,
+         * `end_key`] of the last commit, and place the cursor at the first
+         * key. Empty `start_key` or `end_key` means no bound.
+         *
+         * Returns `NOT_OPENED` if the store is not opened.
+         */
+        PackedBtreeStatus init(PackedBtreeStore* store,
+                               const SizedBuf& start_key,
+                               const SizedBuf& end_key);
+
+        /**
+         * Iteration by sequence number. Not implemented yet.
+         */
+        PackedBtreeStatus initSN(PackedBtreeStore* store,
+                                 uint64_t min_seq,
+                                 uint64_t max_seq);
+
+        /**
+         * Same as `PackedBtree::Iterator::get()`: key, meta, and value are
+         * newly allocated, and the caller is responsible for freeing them.
+         */
+        PackedBtreeStatus get(SizedBuf* key_out,
+                              uint64_t* seq_num_out,
+                              SizedBuf* meta_out,
+                              SizedBuf* value_out);
+
+        PackedBtreeStatus getMeta(SizedBuf* key_out,
+                                  uint64_t* seq_num_out,
+                                  SizedBuf* meta_out,
+                                  size_t* value_size_out);
+
+        PackedBtreeStatus prev();
+
+        PackedBtreeStatus next();
+
+        PackedBtreeStatus seek(const SizedBuf& key, SeekOption opt = GREATER);
+
+        /**
+         * Seek by sequence number. Not implemented yet.
+         */
+        PackedBtreeStatus seekSN(uint64_t seqnum, SeekOption opt = GREATER);
+
+        PackedBtreeStatus gotoBegin();
+
+        PackedBtreeStatus gotoEnd();
+
+        PackedBtreeStatus close();
+
+    private:
+        // Iterator of the key tree.
+        PackedBtree::Iterator keyItr;
+    };
+
 private:
     class TreeFileOps;
 

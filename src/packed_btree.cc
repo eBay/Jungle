@@ -357,11 +357,8 @@ PackedBtreeStatus PackedBtree::get(const SizedBuf& key,
         if (!s) return s;
 
         std::unique_ptr<PackedBtreeNode> child(new PackedBtreeNode());
-        s = opt.fileOps->read(child_offset, *child);
+        s = readChild(*node, child_offset, *child);
         if (!s) return s;
-        if (child->getHeight() != node->getHeight() - 1) {
-            return PackedBtreeStatus::CORRUPTED_NODE;
-        }
         loaded = std::move(child);
         node = loaded.get();
     }
@@ -374,6 +371,34 @@ PackedBtreeStatus PackedBtree::get(const SizedBuf& key,
     if (meta_out) meta_out->alloc(meta);
     if (value_out) value_out->alloc(value);
     return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtree::readChild(const PackedBtreeNode& parent,
+                                         uint64_t offset,
+                                         PackedBtreeNode& child_out) const
+{
+    PackedBtreeStatus s = opt.fileOps->read(offset, child_out);
+    if (!s) return s;
+    // Also guarantees that the traversal ends.
+    if (child_out.getHeight() != parent.getHeight() - 1) {
+        return PackedBtreeStatus::CORRUPTED_NODE;
+    }
+    return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtree::readChildAt(const PackedBtreeNode& parent,
+                                           size_t idx,
+                                           PackedBtreeNode& child_out) const
+{
+    SizedBuf value;
+    PackedBtreeStatus s = parent.getAt(idx, nullptr, nullptr, nullptr, &value);
+    if (!s) return s;
+
+    uint64_t offset = 0;
+    if (!decode_offset(value, offset)) {
+        return PackedBtreeStatus::CORRUPTED_NODE;
+    }
+    return readChild(parent, offset, child_out);
 }
 
 PackedBtreeStatus PackedBtree::commitNode(MemNode& mem_node,

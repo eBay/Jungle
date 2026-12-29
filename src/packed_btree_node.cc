@@ -250,18 +250,7 @@ bool PackedBtreeNode::findFloorInBinary(const SizedBuf& key,
                                         EntryView& out) const
 {
     // The last key <= `key`.
-    size_t lo = 0, hi = numBinaryKeys;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        EntryView entry;
-        readBinaryEntry(mid, entry);
-        if (cmp_split_key(entry.keyPrefix, entry.keySuffix, key) <= 0) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    for (size_t idx = lo; idx > 0; --idx) {
+    for (size_t idx = upperBound(key); idx > 0; --idx) {
         readBinaryEntry(idx - 1, out);
         key_out = join_split_key(out.keyPrefix, out.keySuffix);
         if (!skip_tombstones || !isTombstone(key_out)) return true;
@@ -832,6 +821,51 @@ PackedBtreeStatus PackedBtreeNode::getFirstLatest(std::string* key_out,
         return PackedBtreeStatus::KEY_NOT_FOUND;
     }
     if (key_out) key_out->swap(found_key);
+    exportEntry(entry, seq_num_out, meta_out, value_out);
+    return PackedBtreeStatus::OK;
+}
+
+size_t PackedBtreeNode::lowerBound(const SizedBuf& key) const {
+    size_t lo = 0, hi = numBinaryKeys;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        EntryView entry;
+        readBinaryEntry(mid, entry);
+        if (cmp_split_key(entry.keyPrefix, entry.keySuffix, key) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+size_t PackedBtreeNode::upperBound(const SizedBuf& key) const {
+    size_t lo = 0, hi = numBinaryKeys;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        EntryView entry;
+        readBinaryEntry(mid, entry);
+        if (cmp_split_key(entry.keyPrefix, entry.keySuffix, key) <= 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+PackedBtreeStatus PackedBtreeNode::getAt(size_t idx,
+                                         std::string* key_out,
+                                         uint64_t* seq_num_out,
+                                         SizedBuf* meta_out,
+                                         SizedBuf* value_out) const
+{
+    if (idx >= numBinaryKeys) return PackedBtreeStatus::INVALID_PARAMETERS;
+
+    EntryView entry;
+    readBinaryEntry(idx, entry);
+    if (key_out) *key_out = join_split_key(entry.keyPrefix, entry.keySuffix);
     exportEntry(entry, seq_num_out, meta_out, value_out);
     return PackedBtreeStatus::OK;
 }

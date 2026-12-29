@@ -240,6 +240,40 @@ public:
                                      SizedBuf* meta_out,
                                      SizedBuf* value_out) const;
 
+    /*
+     * Index-based lookups for readers, on the binary only. Indexes are in
+     * key order, from 0 to `getNumBinaryKeys() - 1`.
+     */
+
+    /**
+     * Number of keys in the binary only, for readers.
+     */
+    size_t getNumBinaryKeys() const { return numBinaryKeys; }
+
+    /**
+     * Index of the first key in the binary that is equal to or bigger than
+     * the given key. `getNumBinaryKeys()` if there is no such key.
+     */
+    size_t lowerBound(const SizedBuf& key) const;
+
+    /**
+     * Index of the first key in the binary that is bigger than the given
+     * key. `getNumBinaryKeys()` if there is no such key.
+     */
+    size_t upperBound(const SizedBuf& key) const;
+
+    /**
+     * Read the key at the given index of the binary, for readers.
+     * Returns `INVALID_PARAMETERS` if the index is out of range.
+     *
+     * Outputs are the same as `getFloor()`.
+     */
+    PackedBtreeStatus getAt(size_t idx,
+                            std::string* key_out,
+                            uint64_t* seq_num_out,
+                            SizedBuf* meta_out,
+                            SizedBuf* value_out) const;
+
     /**
      * The last encoded or decoded binary, owned by this node.
      * Valid until the next `encode()` or `decode()`.

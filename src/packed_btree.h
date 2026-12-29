@@ -209,6 +209,150 @@ public:
      */
     PackedBtreeStatus commit();
 
+    /**
+     * Iterator over the last commit of the tree, in key order.
+     *
+     * It is a snapshot: it sees the last commit at `init()`, and is not
+     * affected by later modifications or commits. Uncommitted changes are
+     * never seen. It reads nodes from the file through the file operations
+     * of the tree, so the tree should outlive the iterator.
+     *
+     * Same API and behavior as `TableFile::Iterator`:
+     *   - `init()` places the cursor at the first key in the range.
+     *   - `next()` and `prev()` return `OUT_OF_RANGE` at the end, and the
+     *     cursor stays where it was.
+     *   - `seek()` with `GREATER` goes to the smallest key equal to or
+     *     bigger than the given key, and if there is no such key, to the
+     *     last key. `SMALLER` is the opposite.
+     *   - `get()` returns `KEY_NOT_FOUND` if there is no key in the range.
+     *
+     * Not thread-safe.
+     */
+    class Iterator {
+    public:
+        Iterator();
+        ~Iterator();
+
+        enum SeekOption {
+            GREATER = 0,
+            SMALLER = 1,
+        };
+
+        /**
+         * Initialize the iterator over the keys in [`start_key`,
+         * `end_key`] of the last commit, and place the cursor at the first
+         * key. Empty `start_key` or `end_key` means no bound.
+         *
+         * If the tree has never been committed, the iterator has no key.
+         */
+        PackedBtreeStatus init(PackedBtree* tree,
+                               const SizedBuf& start_key,
+                               const SizedBuf& end_key);
+
+        /**
+         * Iteration by sequence number. Not implemented yet.
+         */
+        PackedBtreeStatus initSN(PackedBtree* tree,
+                                 uint64_t min_seq,
+                                 uint64_t max_seq);
+
+        /**
+         * Get the key at the cursor. Returns `KEY_NOT_FOUND` if there is
+         * no key in the range.
+         *
+         * Key, meta, and value are copied into newly allocated memory.
+         * The caller is responsible for freeing them, by using
+         * `SizedBuf::free()` or `SizedBuf::Holder`.
+         *
+         * @param[out] key_out Can be `nullptr`.
+         * @param[out] seq_num_out Can be `nullptr`.
+         * @param[out] meta_out Can be `nullptr`.
+         * @param[out] value_out Can be `nullptr`.
+         */
+        PackedBtreeStatus get(SizedBuf* key_out,
+                              uint64_t* seq_num_out,
+                              SizedBuf* meta_out,
+                              SizedBuf* value_out);
+
+        /**
+         * Same as `get()`, but returns the value size instead of the value.
+         *
+         * @param[out] value_size_out Can be `nullptr`.
+         */
+        PackedBtreeStatus getMeta(SizedBuf* key_out,
+                                  uint64_t* seq_num_out,
+                                  SizedBuf* meta_out,
+                                  size_t* value_size_out);
+
+        PackedBtreeStatus prev();
+
+        PackedBtreeStatus next();
+
+        /**
+         * Move the cursor to the given key, or a nearby key according to
+         * `opt`. If there is no such key in the range, it moves to the last
+         * key (`GREATER`) or the first key (`SMALLER`).
+         *
+         * Returns `OUT_OF_RANGE` if there is no key in the range.
+         */
+        PackedBtreeStatus seek(const SizedBuf& key, SeekOption opt = GREATER);
+
+        /**
+         * Seek by sequence number. Not implemented yet.
+         */
+        PackedBtreeStatus seekSN(uint64_t seqnum, SeekOption opt = GREATER);
+
+        PackedBtreeStatus gotoBegin();
+
+        PackedBtreeStatus gotoEnd();
+
+        PackedBtreeStatus close();
+
+    private:
+        // A node on the path from the root to the cursor.
+        struct Level {
+            std::shared_ptr<const PackedBtreeNode> node;
+            // Index of the child, or of the key for a terminal node.
+            size_t idx;
+        };
+        using Path = std::vector<Level>;
+
+        PackedBtreeStatus descend(Path& path,
+                                  const SizedBuf* key,
+                                  bool forward);
+
+        PackedBtreeStatus locate(const SizedBuf* key,
+                                 bool forward,
+                                 Path& path_out);
+
+        PackedBtreeStatus normalizeForward(Path& path);
+
+        PackedBtreeStatus normalizeBackward(Path& path);
+
+        PackedBtreeStatus seekInRange(const SizedBuf* key,
+                                      bool forward,
+                                      bool& found_out);
+
+        bool afterEnd(const std::string& key) const;
+
+        bool beforeStart(const std::string& key) const;
+
+        // `nullptr` if not initialized.
+        PackedBtree* tree;
+
+        // Root of the last commit at `init()`. `nullptr` if the tree
+        // has never been committed.
+        std::shared_ptr<const PackedBtreeNode> root;
+
+        std::string startKey;
+        std::string endKey;
+        bool hasEndKey;
+
+        // Path to the key at the cursor. Empty if there is no key in
+        // the range.
+        Path path;
+    };
+
 private:
     struct MemNode {
         PackedBtreeNode node;
@@ -253,6 +397,14 @@ private:
 
     PackedBtreeStatus commitNode(MemNode& mem_node, uint64_t& offset_out);
 
+    PackedBtreeStatus readChild(const PackedBtreeNode& parent,
+                                uint64_t offset,
+                                PackedBtreeNode& child_out) const;
+
+    PackedBtreeStatus readChildAt(const PackedBtreeNode& parent,
+                                  size_t idx,
+                                  PackedBtreeNode& child_out) const;
+
     PackedBtreeOptions opt;
 
     Header header;
@@ -261,8 +413,9 @@ private:
     std::unique_ptr<MemNode> root;
 
     // Root of the last commit, for readers. Never modified, but replaced
-    // at commit. `nullptr` if never committed.
-    std::unique_ptr<PackedBtreeNode> committedRoot;
+    // at commit. Iterators share it as their snapshot.
+    // `nullptr` if never committed.
+    std::shared_ptr<const PackedBtreeNode> committedRoot;
 
     // True if the root has been modified after the last commit,
     // which means there is something to commit.

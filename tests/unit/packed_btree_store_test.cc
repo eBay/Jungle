@@ -471,6 +471,198 @@ int multi_level_test() {
     return 0;
 }
 
+using StoreItr = PackedBtreeStore::Iterator;
+
+// The key at the cursor should be `key`, with its record in `model`.
+static int check_cursor(StoreItr& itr,
+                        const Model& model,
+                        const std::string& key)
+{
+    auto entry = model.find(key);
+    CHK_TRUE(entry != model.end());
+
+    SizedBuf key_out, meta_out, value_out;
+    SizedBuf::Holder h_key(key_out);
+    SizedBuf::Holder h_meta(meta_out);
+    SizedBuf::Holder h_value(value_out);
+    uint64_t seq_num_out = 0;
+    CHK_Z(itr.get(&key_out, &seq_num_out, &meta_out, &value_out));
+    CHK_EQ(key, key_out.toString());
+    CHK_EQ(entry->second.seqNum, seq_num_out);
+    CHK_EQ(entry->second.meta, meta_out.toString());
+    CHK_EQ(entry->second.value, value_out.toString());
+
+    SizedBuf key_meta_out, meta_meta_out;
+    SizedBuf::Holder h_key_meta(key_meta_out);
+    SizedBuf::Holder h_meta_meta(meta_meta_out);
+    size_t value_size_out = 0;
+    CHK_Z(itr.getMeta(&key_meta_out, nullptr,
+                      &meta_meta_out, &value_size_out));
+    CHK_EQ(key, key_meta_out.toString());
+    CHK_EQ(entry->second.meta, meta_meta_out.toString());
+    CHK_EQ(entry->second.value.size(), value_size_out);
+    return 0;
+}
+
+// Iterate all keys forward and backward against `model`.
+static int verify_iteration(PackedBtreeStore& store, const Model& model) {
+    StoreItr itr;
+    CHK_Z(itr.init(&store, SizedBuf(), SizedBuf()));
+    if (model.empty()) {
+        CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+               itr.get(nullptr, nullptr, nullptr, nullptr).getValue());
+        CHK_EQ(PackedBtreeStatus::OUT_OF_RANGE, itr.next().getValue());
+        CHK_EQ(PackedBtreeStatus::OUT_OF_RANGE, itr.prev().getValue());
+        return 0;
+    }
+
+    for (auto entry = model.begin(); entry != model.end(); ++entry) {
+        if (entry != model.begin()) CHK_Z(itr.next());
+        CHK_Z(check_cursor(itr, model, entry->first));
+    }
+    CHK_EQ(PackedBtreeStatus::OUT_OF_RANGE, itr.next().getValue());
+
+    CHK_Z(itr.gotoEnd());
+    for (auto entry = model.rbegin(); entry != model.rend(); ++entry) {
+        if (entry != model.rbegin()) CHK_Z(itr.prev());
+        CHK_Z(check_cursor(itr, model, entry->first));
+    }
+    CHK_EQ(PackedBtreeStatus::OUT_OF_RANGE, itr.prev().getValue());
+    return 0;
+}
+
+int iterator_test() {
+    MemFileOps fops;
+    PackedBtreeStore store(make_options(fops, 256));
+
+    StoreItr itr;
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS,
+           itr.init(nullptr, SizedBuf(), SizedBuf()).getValue());
+    CHK_EQ(PackedBtreeStatus::NOT_OPENED,
+           itr.init(&store, SizedBuf(), SizedBuf()).getValue());
+    CHK_EQ(PackedBtreeStatus::NOT_INITIALIZED, itr.next().getValue());
+    CHK_EQ(PackedBtreeStatus::NOT_INITIALIZED,
+           itr.get(nullptr, nullptr, nullptr, nullptr).getValue());
+    CHK_EQ(PackedBtreeStatus::NOT_IMPLEMENTED,
+           itr.initSN(&store, 0, UINT64_MAX).getValue());
+
+    CHK_Z(store.open(FILE_NAME));
+    CHK_Z(verify_iteration(store, Model()));
+    CHK_Z(itr.init(&store, SizedBuf(), SizedBuf()));
+    CHK_EQ(PackedBtreeStatus::NOT_IMPLEMENTED, itr.seekSN(1).getValue());
+
+    Model model;
+    for (size_t ii = 0; ii < 1000; ii += 2) {
+        MetaValue mv{0, "m" + std::to_string(ii), "v" + std::to_string(ii)};
+        CHK_Z(set_model(store, model, make_key(ii), mv));
+    }
+    // Not visible before commit.
+    CHK_Z(verify_iteration(store, Model()));
+    CHK_Z(store.commit());
+    CHK_Z(verify_iteration(store, model));
+
+    // Range and seek.
+    CHK_Z(itr.init(&store, SizedBuf(make_key(101)), SizedBuf(make_key(200))));
+    CHK_Z(check_cursor(itr, model, make_key(102)));
+    CHK_Z(itr.gotoEnd());
+    CHK_Z(check_cursor(itr, model, make_key(200)));
+    CHK_Z(itr.seek(SizedBuf(make_key(151))));
+    CHK_Z(check_cursor(itr, model, make_key(152)));
+    CHK_Z(itr.seek(SizedBuf(make_key(151)), StoreItr::SMALLER));
+    CHK_Z(check_cursor(itr, model, make_key(150)));
+    CHK_Z(itr.seek(SizedBuf(make_key(500))));
+    CHK_Z(check_cursor(itr, model, make_key(200)));
+    CHK_Z(itr.seek(SizedBuf(make_key(0)), StoreItr::SMALLER));
+    CHK_Z(check_cursor(itr, model, make_key(102)));
+    CHK_Z(itr.init(&store, SizedBuf(make_key(101)), SizedBuf(make_key(101))));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           itr.get(nullptr, nullptr, nullptr, nullptr).getValue());
+    CHK_EQ(PackedBtreeStatus::OUT_OF_RANGE,
+           itr.seek(SizedBuf(make_key(101))).getValue());
+
+    // Snapshot of the last commit at `init()`.
+    CHK_Z(itr.init(&store, SizedBuf(), SizedBuf()));
+    CHK_Z(itr.seek(SizedBuf(make_key(500))));
+    Model old_model = model;
+    for (size_t ii = 0; ii < 1000; ii += 6) {
+        CHK_Z(store.del(SizedBuf(make_key(ii))));
+        model.erase(make_key(ii));
+    }
+    for (size_t ii = 1; ii < 1000; ii += 10) {
+        CHK_Z(set_model(store, model, make_key(ii), MetaValue{0, "", "new"}));
+    }
+    CHK_Z(store.commit());
+    CHK_Z(verify_iteration(store, model));
+    CHK_Z(check_cursor(itr, old_model, make_key(500)));
+    CHK_Z(itr.next());
+    CHK_Z(check_cursor(itr, old_model, make_key(502)));
+    CHK_Z(itr.close());
+
+    CHK_Z(reopen(store));
+    CHK_Z(verify_iteration(store, model));
+
+    // Not initialized after close.
+    CHK_EQ(PackedBtreeStatus::NOT_INITIALIZED, itr.gotoBegin().getValue());
+    CHK_Z(store.close());
+    CHK_EQ(PackedBtreeStatus::NOT_OPENED,
+           itr.init(&store, SizedBuf(), SizedBuf()).getValue());
+    return 0;
+}
+
+int iterator_read_failure_test() {
+    MemFileOps fops;
+    PackedBtreeStore store(make_options(fops, 256));
+    CHK_Z(store.open(FILE_NAME));
+
+    Model model;
+    for (size_t ii = 0; ii < 1000; ++ii) {
+        CHK_Z(set_model(store, model, make_key(ii),
+                        MetaValue{0, "", std::to_string(ii)}));
+    }
+    CHK_Z(store.commit());
+    CHK_Z(reopen(store));
+
+    // Fail at each read of init.
+    StoreItr itr;
+    size_t num_failures = 0;
+    for (size_t ii = 0; ; ++ii) {
+        fops.readsBeforeFailure = ii;
+        PackedBtreeStatus s = itr.init(&store, SizedBuf(), SizedBuf());
+        fops.readsBeforeFailure = SIZE_MAX;
+        if (s) break;
+        CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
+        CHK_EQ(PackedBtreeStatus::NOT_INITIALIZED,
+               itr.get(nullptr, nullptr, nullptr, nullptr).getValue());
+        num_failures++;
+    }
+    CHK_GTEQ(num_failures, (size_t)2);
+    CHK_Z(check_cursor(itr, model, make_key(0)));
+
+    // Fail at each move crossing terminal nodes. The cursor stays.
+    num_failures = 0;
+    for (size_t ii = 1; ii < 1000; ++ii) {
+        fops.readsBeforeFailure = 0;
+        PackedBtreeStatus s = itr.next();
+        fops.readsBeforeFailure = SIZE_MAX;
+        if (!s) {
+            CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
+            CHK_Z(check_cursor(itr, model, make_key(ii - 1)));
+            CHK_Z(itr.next());
+            num_failures++;
+        }
+        CHK_Z(check_cursor(itr, model, make_key(ii)));
+    }
+    CHK_GT(num_failures, (size_t)0);
+
+    fops.readsBeforeFailure = 0;
+    PackedBtreeStatus s = itr.seek(SizedBuf(make_key(10)));
+    fops.readsBeforeFailure = SIZE_MAX;
+    CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
+    CHK_Z(check_cursor(itr, model, make_key(999)));
+    CHK_Z(itr.close());
+    return 0;
+}
+
 int big_node_test() {
     MemFileOps fops;
     // Nodes are read by 256 bytes first.
@@ -1028,6 +1220,8 @@ int main(int argc, char** argv) {
     ts.doTest("marker format test", marker_format_test);
     ts.doTest("set del get test", set_del_get_test);
     ts.doTest("multi level test", multi_level_test);
+    ts.doTest("iterator test", iterator_test);
+    ts.doTest("iterator read failure test", iterator_read_failure_test);
     ts.doTest("big node test", big_node_test);
     ts.doTest("seq num test", seq_num_test);
     ts.doTest("backward scan test", backward_scan_test);

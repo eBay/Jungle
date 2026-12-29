@@ -24,6 +24,7 @@ Packed B+tree is Jungle's own append-only B+tree. It is being developed as an al
   * [Tree APIs](#tree-apis)
   * [Split](#split)
   * [Commit](#commit)
+  * [Iterator](#iterator)
 * [Store](#store)
   * [File layout](#file-layout)
   * [Marker](#marker)
@@ -32,6 +33,7 @@ Packed B+tree is Jungle's own append-only B+tree. It is being developed as an al
   * [Sequence numbers](#sequence-numbers)
   * [Store commit](#store-commit)
   * [Open](#open)
+  * [Store iterator](#store-iterator)
 * [Serialization helpers](#serialization-helpers)
 * [Source files](#source-files)
 
@@ -57,6 +59,8 @@ The work is being done in steps.
 | Tree (`PackedBtree`): traversal, point operations, dirty nodes, and commit | Done |
 | Node split | Done |
 | Store (`PackedBtreeStore`): file layout, commit marker, and open | Done |
+| Iterator (`PackedBtree::Iterator`, `PackedBtreeStore::Iterator`): key order, on a snapshot of the last commit | Done |
+| Iterator by sequence number | Not started |
 | Integration with table files | Not started |
 
 
@@ -207,6 +211,9 @@ All APIs return `PackedBtreeStatus` ([packed_btree_status.h](../src/packed_btree
 | `getFloor(key, key_out*, seq_num_out*, meta_out*, value_out*)` | Find the largest key equal to or smaller than the given key, in the binary only, for readers. `key_out` is a copy, since a key in the binary is split into the common prefix and the rest. Other outputs are the same as `get()`. Returns `KEY_NOT_FOUND` if there is no such key. |
 | `getFirst(key_out*, seq_num_out*, meta_out*, value_out*)` | Find the smallest key in the binary only, for readers. Outputs are the same as `getFloor()`. Returns `KEY_NOT_FOUND` if there is no key. |
 | `getLatest()`, `getFloorLatest()`, `getFirstLatest()` | Same as above, but including the dirty map, for the writer. |
+| `getNumBinaryKeys()` | Number of keys in the binary only, for readers. |
+| `lowerBound(key)`, `upperBound(key)` | Index of the first key in the binary that is equal to or bigger than (`lowerBound()`), or bigger than (`upperBound()`) the given key, for readers. `getNumBinaryKeys()` if there is no such key. |
+| `getAt(idx, key_out*, seq_num_out*, meta_out*, value_out*)` | Read the key at the given index of the binary, for readers. Outputs are the same as `getFloor()`. Returns `INVALID_PARAMETERS` if the index is out of range. |
 | `getBinary()` | The last encoded or decoded binary, owned by the node. Empty if never encoded or decoded. |
 | `getNodeLength(encoded, length_out)` | Static. Read the node length from the header of the given binary, without verifying the rest. The binary needs only `HEADER_SIZE` bytes, so that the caller can know how much to read for the entire node. Returns `INVALID_MAGIC`, or `CORRUPTED_NODE` if the binary or node length is smaller than `HEADER_SIZE`. |
 | `getNumKeys()` | Number of keys, including the dirty map. Exact. |
@@ -234,6 +241,9 @@ Status codes:
 | `MARKER_NOT_FOUND` | (Store) The file is not empty, but has no marker. |
 | `CORRUPTED_MARKER` | (Store) The marker has a valid CRC, but a different number of trees. |
 | `INVALID_SEQNUM` | (Store) The given sequence number is not bigger than the last one, or no more sequence numbers can be assigned. |
+| `OUT_OF_RANGE` | (Iterator) No more key to move to, or no key in the range. |
+| `NOT_INITIALIZED` | (Iterator) The iterator is not initialized. |
+| `NOT_IMPLEMENTED` | (Iterator) Not implemented yet: `initSN()` and `seekSN()`. |
 
 #### [Encode](#contents)
 
@@ -382,6 +392,41 @@ Since it is copy-on-write, unmodified subtrees are shared with the previous root
 
 If any step fails, the header is not changed and all in-memory nodes are kept, so that no change is lost and `commit()` can be retried. Nodes appended before the failure are left unreferenced, and children already appended are appended again at the retry.
 
+#### [Iterator](#contents)
+
+`PackedBtree::Iterator` iterates the keys of a tree in key order. It has the same API and behavior as `TableFile::Iterator`, except for the parameters: it takes a `PackedBtree` instead of a `DB` and `TableFile`, and returns key, sequence number, meta, and value instead of a `Record`.
+
+It is a snapshot of the last commit at `init()`:
+
+* At `init()`, it takes the committed root of the tree, which is shared (`std::shared_ptr`) rather than copied. A later commit or `open()` replaces the committed root of the tree, but the iterator keeps the old one.
+* Other nodes are read from the file through `PackedBtreeFileOps`, by the offsets in the committed nodes. Since the tree is append-only, they are never overwritten.
+* Uncommitted changes, i.e., the dirty nodes of the writer in memory, are never seen.
+* If the tree has never been committed, the iterator has no key.
+
+The iterator keeps the path from the root to the terminal node of the cursor, with the index in each node, so that `next()` and `prev()` read a node only when the cursor moves to another terminal node. It uses the index-based lookups for readers of `PackedBtreeNode` (`getNumBinaryKeys()`, `lowerBound()`, `upperBound()`, and `getAt()`). Since nodes are never merged, a terminal node can be empty after its keys are removed; such nodes are skipped.
+
+The tree should outlive the iterator. `PackedBtree::Iterator` is not thread-safe. For a store, use [`PackedBtreeStore::Iterator`](#store-iterator), which wraps it.
+
+| API | Description |
+|---|---|
+| `init(tree, start_key, end_key)` | Iterate the keys in [`start_key`, `end_key`] (both inclusive) of the last commit, and place the cursor at the first key. Empty `start_key` or `end_key` means no bound. If reading a node fails, the error is returned and the iterator is not initialized. |
+| `initSN(tree, min_seq, max_seq)` | Not implemented yet (`NOT_IMPLEMENTED`). |
+| `get(key_out*, seq_num_out*, meta_out*, value_out*)` | The key at the cursor. Key, meta, and value are newly allocated, same as `PackedBtree::get()`. Any output can be `nullptr`. Returns `KEY_NOT_FOUND` if there is no key in the range. |
+| `getMeta(key_out*, seq_num_out*, meta_out*, value_size_out*)` | Same as `get()`, but returns the value size instead of the value. Unlike `TableFile::Iterator`, there is no offset output, since a record does not have its own offset. |
+| `next()`, `prev()` | Move the cursor to the next or previous key. Returns `OUT_OF_RANGE` if there is no more key in the range, and the cursor stays where it was. |
+| `seek(key, opt)` | `GREATER` (default): the smallest key equal to or bigger than `key`, or the last key if there is no such key. `SMALLER`: the largest key equal to or smaller than `key`, or the first key if there is no such key. Empty `key` is the same as `gotoBegin()`. Returns `OUT_OF_RANGE` if there is no key in the range. |
+| `seekSN(seqnum, opt)` | Not implemented yet (`NOT_IMPLEMENTED`). |
+| `gotoBegin()`, `gotoEnd()` | Move the cursor to the first or last key. `OK` even if there is no key in the range. |
+| `close()` | Release the snapshot. Also called by the destructor. |
+
+All APIs except `init()`, `initSN()`, and `close()` return `NOT_INITIALIZED` if the iterator is not initialized. If reading a node fails during a move, the error (from `PackedBtreeFileOps`, or `CORRUPTED_NODE`) is returned, and the cursor stays where it was, so that the move can be retried.
+
+Differences from `TableFile::Iterator`, all of which are corner cases of the ForestDB iterator:
+
+* `seek()` with a key outside the range is clamped to the range. E.g., with keys `b`, `d`, `f`, `h` and range [`c`, `z`], `seek("a", GREATER)` goes to `d`, while the ForestDB iterator goes to `h`, the other end. The same goes for `SMALLER` with a key bigger than the end key.
+* `get()` with no key in the range returns `KEY_NOT_FOUND`, while `TableFile::Iterator` returns `ERROR` from ForestDB.
+* `next()` and `prev()` with no key in the range return `OUT_OF_RANGE`, while `TableFile::Iterator` hits an assertion in debug builds.
+
 
 -----
 ### [Store](#contents)
@@ -495,6 +540,20 @@ Anything after the last marker, e.g., an incomplete commit, is ignored and left 
 * If no marker is found in a non-empty file, `MARKER_NOT_FOUND` is returned. E.g., a crash before the first commit completes.
 * If the last marker is a marker with an unknown format version or a different number of trees, an error is returned, rather than falling back to an older marker, which would silently roll back the data.
 
+#### [Store iterator](#contents)
+
+`PackedBtreeStore::Iterator` is the iterator of the store, which corresponds to `TableFile::Iterator`. It has the same APIs as [`PackedBtree::Iterator`](#iterator), except that `init()` and `initSN()` take a `PackedBtreeStore`:
+
+| API | Description |
+|---|---|
+| `init(store, start_key, end_key)` | `PackedBtree::Iterator::init()` on the key tree. Returns `NOT_OPENED` if the store is not opened. |
+| `initSN(store, min_seq, max_seq)`, `seekSN(seqnum, opt)` | Not implemented yet (`NOT_IMPLEMENTED`). They will use a sequence number tree. |
+| Others | Same as `PackedBtree::Iterator`. Errors from `FileOps` are returned as `FILE_IO_ERROR`. |
+
+It is a snapshot of the last commit of the key tree at `init()`. Same as `get()`, it sees the key tree as soon as the tree is committed in step 1 of [Store commit](#store-commit), even if a later step fails.
+
+The store should stay opened while the iterator is used: the iterator should be closed before the store is closed.
+
 
 -----
 ### [Serialization helpers](#contents)
@@ -519,8 +578,10 @@ Keys, metas, and values are not copied out by `RwSerializer::get()`. Instead, th
 |---|---|
 | [src/packed_btree_node.h](../src/packed_btree_node.h), [src/packed_btree_node.cc](../src/packed_btree_node.cc) | `PackedBtreeNode`. |
 | [src/packed_btree.h](../src/packed_btree.h), [src/packed_btree.cc](../src/packed_btree.cc) | `PackedBtree` and `PackedBtreeFileOps`. |
+| [src/packed_btree_iterator.cc](../src/packed_btree_iterator.cc) | `PackedBtree::Iterator` and `PackedBtreeStore::Iterator`. |
 | [src/packed_btree_store.h](../src/packed_btree_store.h), [src/packed_btree_store.cc](../src/packed_btree_store.cc) | `PackedBtreeStore`. |
 | [src/packed_btree_status.h](../src/packed_btree_status.h) | `PackedBtreeStatus`. |
 | [tests/unit/packed_btree_node_test.cc](../tests/unit/packed_btree_node_test.cc) | Unit tests: byte-level format, basic and random operations against a model, lookups for readers and the writer, floor and first lookups, size estimation (exact without common prefix, and never underestimated), split, common prefix changes, corruption detection, decoding from a bigger buffer, height, node length, small/large node transition, and limits. |
 | [tests/unit/packed_btree_test.cc](../tests/unit/packed_btree_test.cc) | Unit tests with an in-memory `PackedBtreeFileOps`: empty tree, single node, a hand-built tree of height 3 (routing, dirty nodes kept in memory, commit cascade, old root snapshot), random operations against a model, readers seeing the last commit only (including after a failed commit), read and append failures at each step, corrupted non-terminal nodes, and split: ascending/descending/random inserts, cascading splits up to the root, split by update, records bigger than the max size, random operations with commit failures, and upsert (insert or update, lowering separator keys). After each commit, the tree is walked through the file to verify heights, that all keys of each child are within its separator key and the next one, node sizes, and all records. |
-| [tests/unit/packed_btree_store_test.cc](../tests/unit/packed_btree_store_test.cc) | Unit tests with an in-memory Jungle `FileOps` with fault injection (failed reads, partial writes, and failed `fsync()`): empty store, byte-level marker format, set/del/get, sequence number assignment (automatic and explicit, saved in the marker, lost if uncommitted), a multi-level tree across reopens, nodes bigger than the first read, backward scan over incomplete commits and corrupted markers, markers with an unknown version or a different number of trees, read failures at open and get, write and `fsync()` failures at each step of commit followed by a retry or a crash, random operations with commit failures and crashes, and a real file with `FileOpsPosix`. |
+| [tests/unit/packed_btree_iterator_test.cc](../tests/unit/packed_btree_iterator_test.cc) | Unit tests of `PackedBtree::Iterator` with an in-memory `PackedBtreeFileOps`: uninitialized and empty iterators, all combinations of ranges and seek keys on a single node (including the same results as `TableFile::Iterator`), forward and backward scans, seeks, and random moves against a model on a multi-level tree, empty terminal nodes (including an entire subtree), snapshot isolation from later modifications, commits, and reopen, read failures at each move with the cursor kept, and corrupted nodes. |
+| [tests/unit/packed_btree_store_test.cc](../tests/unit/packed_btree_store_test.cc) | Unit tests with an in-memory Jungle `FileOps` with fault injection (failed reads, partial writes, and failed `fsync()`): empty store, byte-level marker format, set/del/get, sequence number assignment (automatic and explicit, saved in the marker, lost if uncommitted), a multi-level tree across reopens, nodes bigger than the first read, backward scan over incomplete commits and corrupted markers, markers with an unknown version or a different number of trees, read failures at open and get, write and `fsync()` failures at each step of commit followed by a retry or a crash, random operations with commit failures and crashes, the store iterator (ranges, seeks, snapshot across commits and reopen, and read failures at init and each move with the cursor kept), and a real file with `FileOpsPosix`. |
