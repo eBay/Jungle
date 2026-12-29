@@ -56,6 +56,29 @@ static uint64_t align_up(uint64_t offset) {
     return align_down(offset + PackedBtreeStore::MARKER_SIZE - 1);
 }
 
+// Max size of UVar.
+static const size_t MAX_UVAR_SIZE = 9;
+
+// Key of the sequence number tree: the sequence number in UVar. Since its
+// length comes first, keys are in the order of sequence numbers.
+static SizedBuf encode_seq_key(uint64_t seq_num,
+                               uint8_t (&buf)[MAX_UVAR_SIZE])
+{
+    RwSerializer rws(buf, MAX_UVAR_SIZE);
+    rws.putUVar(seq_num);
+    return SizedBuf(rws.pos(), buf);
+}
+
+// Value of the sequence number tree: the offset of the terminal node and
+// the index of the record in the node, both in UVar.
+static std::string encode_seq_value(uint64_t node_offset, size_t idx) {
+    uint8_t buf[MAX_UVAR_SIZE * 2];
+    RwSerializer rws(buf, sizeof(buf));
+    rws.putUVar(node_offset);
+    rws.putUVar(idx);
+    return std::string(reinterpret_cast<char*>(buf), rws.pos());
+}
+
 void PackedBtreeStore::encodeMarker(const Marker& marker, uint8_t* buf) {
     // Reserved bytes are zero.
     memset(buf, 0x0, MARKER_SIZE);
@@ -170,6 +193,7 @@ PackedBtreeStore::PackedBtreeStore(const PackedBtreeStoreOptions& options)
     , endOffset(0)
     , lastMarkerOffset(PackedBtree::INVALID_OFFSET)
     , lastSeqNum(0)
+    , keyCommittedSeqNum(0)
 {
     size_t read_size = std::max(opt.treeOptions.maxTerminalNodeSize,
                                 opt.treeOptions.maxNonTerminalNodeSize);
@@ -210,6 +234,8 @@ PackedBtreeStatus PackedBtreeStore::open(const std::string& path) {
     lastMarkerOffset = PackedBtree::INVALID_OFFSET;
     lastMarker = Marker();
     lastSeqNum = 0;
+    keyCommittedSeqNum = 0;
+    pendingSeqChanges.clear();
     createTrees();
 
     // New file.
@@ -229,6 +255,7 @@ PackedBtreeStatus PackedBtreeStore::open(const std::string& path) {
     lastMarkerOffset = marker_offset;
     lastMarker = marker;
     lastSeqNum = marker.lastSeqNum;
+    keyCommittedSeqNum = marker.lastSeqNum;
     return PackedBtreeStatus::OK;
 }
 
@@ -243,6 +270,8 @@ PackedBtreeStatus PackedBtreeStore::close() {
     lastMarkerOffset = PackedBtree::INVALID_OFFSET;
     lastMarker = Marker();
     lastSeqNum = 0;
+    keyCommittedSeqNum = 0;
+    pendingSeqChanges.clear();
     return fs ? PackedBtreeStatus::OK : PackedBtreeStatus::FILE_IO_ERROR;
 }
 
@@ -334,16 +363,55 @@ PackedBtreeStatus PackedBtreeStore::set(const SizedBuf& key,
     if (!fHandle) return PackedBtreeStatus::NOT_OPENED;
     if (seq_num <= lastSeqNum) return PackedBtreeStatus::INVALID_SEQNUM;
 
-    // The sequence number is consumed only if it succeeds.
-    PackedBtreeStatus s = trees[KEY_TREE]->upsert(key, seq_num, meta, value);
-    if (!s) return s;
-    lastSeqNum = seq_num;
-    return PackedBtreeStatus::OK;
+    // The sequence number is consumed if the key has been modified, even if
+    // it fails after that, since the record has it.
+    bool modified = false;
+    uint64_t prev_seq_num = 0;
+    PackedBtreeStatus s = trees[KEY_TREE]->upsert(key, seq_num, meta, value,
+                                                  &modified, &prev_seq_num);
+    if (modified) {
+        lastSeqNum = seq_num;
+        removeSeqNum(prev_seq_num);
+    }
+    return s;
 }
 
 PackedBtreeStatus PackedBtreeStore::del(const SizedBuf& key) {
     if (!fHandle) return PackedBtreeStatus::NOT_OPENED;
-    return trees[KEY_TREE]->remove(key);
+
+    uint64_t prev_seq_num = 0;
+    PackedBtreeStatus s = trees[KEY_TREE]->remove(key, &prev_seq_num);
+    if (!s) return s;
+    removeSeqNum(prev_seq_num);
+    return PackedBtreeStatus::OK;
+}
+
+void PackedBtreeStore::removeSeqNum(uint64_t seq_num) {
+    // A record committed to the key tree is in the sequence number tree,
+    // or will be by the pending changes. Others have never been there.
+    if (seq_num && seq_num <= keyCommittedSeqNum) {
+        pendingSeqChanges[seq_num].clear();
+    }
+}
+
+PackedBtreeStatus PackedBtreeStore::applySeqChanges() {
+    // Applying them more than once is the same as once.
+    PackedBtree& seq_tree = *trees[SEQ_TREE];
+    for (auto& entry: pendingSeqChanges) {
+        uint8_t buf[MAX_UVAR_SIZE];
+        SizedBuf seq_key = encode_seq_key(entry.first, buf);
+        PackedBtreeStatus s;
+        if (entry.second.empty()) {
+            s = seq_tree.remove(seq_key);
+            // Never applied, or already removed by the previous attempt.
+            if (s == PackedBtreeStatus::KEY_NOT_FOUND) continue;
+        } else {
+            s = seq_tree.upsert(seq_key, 0, SizedBuf(),
+                                SizedBuf(entry.second));
+        }
+        if (!s) return s;
+    }
+    return PackedBtreeStatus::OK;
 }
 
 PackedBtreeStatus PackedBtreeStore::get(const SizedBuf& key,
@@ -358,11 +426,28 @@ PackedBtreeStatus PackedBtreeStore::get(const SizedBuf& key,
 PackedBtreeStatus PackedBtreeStore::commit() {
     if (!fHandle) return PackedBtreeStatus::NOT_OPENED;
 
+    // The key tree first, to get the locations of the new records.
+    std::vector<PackedBtree::RecordLocation> new_records;
+    PackedBtreeStatus s =
+        trees[KEY_TREE]->commit(&new_records, keyCommittedSeqNum);
+    if (!s) return s;
+    keyCommittedSeqNum = lastSeqNum;
+    for (auto& rec: new_records) {
+        pendingSeqChanges[rec.seqNum] =
+            encode_seq_value(rec.nodeOffset, rec.idx);
+    }
+
+    // Then the sequence number tree, with the changes so far. If it fails,
+    // the changes are applied again at the retry.
+    s = applySeqChanges();
+    if (!s) return s;
+    s = trees[SEQ_TREE]->commit();
+    if (!s) return s;
+    pendingSeqChanges.clear();
+
     Marker marker;
     marker.lastSeqNum = lastSeqNum;
     for (auto& tree: trees) {
-        PackedBtreeStatus s = tree->commit();
-        if (!s) return s;
         marker.roots.push_back(tree->getHeader().rootOffset);
     }
 
@@ -372,7 +457,7 @@ PackedBtreeStatus PackedBtreeStore::commit() {
     if (marker == lastMarker) return PackedBtreeStatus::OK;
 
     // The nodes should be durable before the marker pointing to them.
-    PackedBtreeStatus s = syncFile();
+    s = syncFile();
     if (!s) return s;
 
     // Zero padding up to the next aligned offset, and then the marker.

@@ -256,6 +256,109 @@ static uint64_t read_u64(const uint8_t* buf) {
     return val;
 }
 
+static uint64_t read_be(const uint8_t* buf, size_t len) {
+    uint64_t val = 0;
+    for (size_t ii = 0; ii < len; ++ii) val = (val << 8) | buf[ii];
+    return val;
+}
+
+static int decode_node(const std::vector<uint8_t>& file,
+                       uint64_t offset,
+                       PackedBtreeNode& node_out)
+{
+    CHK_GT(file.size(), offset);
+    CHK_Z(node_out.decode(SizedBuf(file.size() - offset,
+                                   const_cast<uint8_t*>(file.data()) +
+                                       offset)));
+    return 0;
+}
+
+// Location of a record: offset of the terminal node, and index in it.
+using Location = std::pair<uint64_t, size_t>;
+
+// Sequence number -> location of its record.
+using SeqTree = std::map<uint64_t, Location>;
+
+// Read all entries of the sequence number tree under the given node.
+static int read_seq_tree(const std::vector<uint8_t>& file,
+                         uint64_t node_offset,
+                         SeqTree& seq_tree_out)
+{
+    PackedBtreeNode node;
+    CHK_Z(decode_node(file, node_offset, node));
+    for (size_t ii = 0; ii < node.getNumBinaryKeys(); ++ii) {
+        std::string key;
+        uint64_t seq_num = 0;
+        SizedBuf value;
+        CHK_Z(node.getAt(ii, &key, &seq_num, nullptr, &value));
+        if (node.getHeight() > 1) {
+            CHK_Z(read_seq_tree(file, read_be(value.data, value.size),
+                                seq_tree_out));
+            continue;
+        }
+
+        // Key: sequence number in UVar.
+        const uint8_t* key_buf = reinterpret_cast<const uint8_t*>(key.data());
+        CHK_EQ((size_t)1 + key_buf[0], key.size());
+        uint64_t seq_key = read_be(key_buf + 1, key_buf[0]);
+        CHK_EQ((uint64_t)0, seq_num);
+
+        // Value: node offset and index, both in UVar.
+        CHK_GT(value.size, (size_t)0);
+        size_t offset_len = value.data[0];
+        CHK_GT(value.size, 1 + offset_len);
+        uint64_t offset = read_be(value.data + 1, offset_len);
+        const uint8_t* idx_buf = value.data + 1 + offset_len;
+        CHK_EQ(value.size, 1 + offset_len + 1 + idx_buf[0]);
+        size_t idx = read_be(idx_buf + 1, idx_buf[0]);
+
+        // In key order, which is the order of sequence numbers.
+        if (!seq_tree_out.empty()) {
+            CHK_GT(seq_key, seq_tree_out.rbegin()->first);
+        }
+        seq_tree_out[seq_key] = Location(offset, idx);
+    }
+    return 0;
+}
+
+// The sequence number tree of the last marker should have all records in
+// `model`, each of which points to its record in the key tree.
+static int verify_seq_tree(MemFileOps& fops,
+                           PackedBtreeStore& store,
+                           const Model& model,
+                           SeqTree* seq_tree_out = nullptr)
+{
+    const std::vector<uint8_t>& file = fops.files[FILE_NAME];
+    uint64_t marker_offset = store.getLastMarkerOffset();
+    CHK_GTEQ(file.size(), marker_offset + MARKER_SIZE);
+    uint64_t seq_root = read_u64(file.data() + marker_offset +
+                                 MARKER_ROOTS_POS + 8);
+
+    SeqTree seq_tree;
+    CHK_Z(read_seq_tree(file, seq_root, seq_tree));
+    CHK_EQ(model.size(), seq_tree.size());
+    for (auto& entry: seq_tree) {
+        PackedBtreeNode node;
+        CHK_Z(decode_node(file, entry.second.first, node));
+        CHK_EQ(1, (int)node.getHeight());
+
+        std::string key;
+        uint64_t seq_num = 0;
+        SizedBuf meta, value;
+        CHK_Z(node.getAt(entry.second.second, &key, &seq_num,
+                         &meta, &value));
+        CHK_EQ(entry.first, seq_num);
+
+        auto rec = model.find(key);
+        CHK_TRUE(rec != model.end());
+        CHK_EQ(rec->second.seqNum, seq_num);
+        CHK_EQ(rec->second.meta, meta.toString());
+        CHK_EQ(rec->second.value, value.toString());
+    }
+    if (seq_tree_out) *seq_tree_out = seq_tree;
+    return 0;
+}
+
 // Overwrite the marker at the given offset with the given fields,
 // with a valid CRC.
 static void write_marker(std::vector<uint8_t>& file,
@@ -302,13 +405,14 @@ int empty_store_test() {
     CHK_EQ(PackedBtree::INVALID_OFFSET, store.getLastMarkerOffset());
     CHK_Z(verify_store(store, Model(), {"", "k"}));
 
-    // The empty root node and the marker.
+    // The empty root nodes of both trees and the marker.
     fops.resetCounters();
     CHK_Z(store.commit());
     std::vector<uint8_t>& file = fops.files[FILE_NAME];
     CHK_EQ((uint64_t)MARKER_SIZE, store.getLastMarkerOffset());
     CHK_EQ(MARKER_SIZE * 2, file.size());
-    CHK_EQ((size_t)2, fops.numWrites);
+    CHK_EQ((size_t)3, fops.numWrites);
+    CHK_Z(verify_seq_tree(fops, store, Model()));
     CHK_EQ((size_t)2, fops.numSyncs);
 
     // Nothing to commit.
@@ -340,19 +444,36 @@ int marker_format_test() {
     CHK_Z(store.set(SizedBuf("k1"), 1, SizedBuf("m1"), SizedBuf("v1")));
     CHK_Z(store.commit());
 
-    // A single node of 1 key, and then the marker.
+    // A single node of 1 key for each tree, and then the marker.
     std::vector<uint8_t>& file = fops.files[FILE_NAME];
-    size_t node_length = 0;
+    size_t key_node_length = 0;
     CHK_Z(PackedBtreeNode::getNodeLength(SizedBuf(file.size(), file.data()),
-                                         node_length));
-    CHK_GT(MARKER_SIZE, node_length);
+                                         key_node_length));
+    size_t seq_node_length = 0;
+    CHK_Z(PackedBtreeNode::getNodeLength(
+              SizedBuf(file.size() - key_node_length,
+                       file.data() + key_node_length),
+              seq_node_length));
+    size_t nodes_length = key_node_length + seq_node_length;
+    CHK_GT(MARKER_SIZE, nodes_length);
     CHK_EQ((uint64_t)MARKER_SIZE, store.getLastMarkerOffset());
     CHK_EQ(MARKER_SIZE * 2, file.size());
 
     // Zero padding.
-    for (size_t ii = node_length; ii < MARKER_SIZE; ++ii) {
+    for (size_t ii = nodes_length; ii < MARKER_SIZE; ++ii) {
         CHK_EQ(0, (int)file[ii]);
     }
+
+    // The sequence number tree: key 1 in UVar, and the value pointing to
+    // index 0 of the key tree node at offset 0, both in UVar.
+    PackedBtreeNode seq_node;
+    CHK_Z(decode_node(file, key_node_length, seq_node));
+    CHK_EQ((size_t)1, seq_node.getNumBinaryKeys());
+    std::string seq_key;
+    SizedBuf seq_value;
+    CHK_Z(seq_node.getAt(0, &seq_key, nullptr, nullptr, &seq_value));
+    CHK_EQ(std::string("\x01\x01", 2), seq_key);
+    CHK_EQ(std::string("\x00\x00", 2), seq_value.toString());
 
     const uint8_t* marker = file.data() + MARKER_SIZE;
     CHK_Z(memcmp(marker, "MARK", 4));
@@ -363,14 +484,15 @@ int marker_format_test() {
     CHK_EQ((uint64_t)1, read_u64(marker + MARKER_SEQ_NUM_POS));
     CHK_EQ((int)PackedBtreeStore::NUM_TREES,
            (int)marker[MARKER_NUM_TREES_POS]);
-    // Root of the key tree.
+    // Roots of the key tree and the sequence number tree.
     CHK_EQ((uint64_t)0, read_u64(marker + MARKER_ROOTS_POS));
+    CHK_EQ((uint64_t)key_node_length, read_u64(marker + MARKER_ROOTS_POS + 8));
     // Reserved.
-    for (size_t ii = MARKER_ROOTS_POS + 8; ii < MARKER_SIZE; ++ii) {
+    for (size_t ii = MARKER_ROOTS_POS + 16; ii < MARKER_SIZE; ++ii) {
         CHK_EQ(0, (int)marker[ii]);
     }
 
-    // The next commit: the new root node right after the marker,
+    // The next commit: the new root nodes right after the marker,
     // and the next marker at the next aligned offset.
     CHK_Z(store.set(SizedBuf("k2"), 0x123456789a, SizedBuf(), SizedBuf()));
     CHK_Z(store.commit());
@@ -400,6 +522,7 @@ int set_del_get_test() {
     CHK_Z(verify_store(store, Model(), {"", make_key(0)}));
     CHK_Z(store.commit());
     CHK_Z(verify_store(store, model, {"z"}));
+    CHK_Z(verify_seq_tree(fops, store, model));
 
     // Overwrite, remove, and remove a non-existing key.
     Model committed_model = model;
@@ -422,12 +545,14 @@ int set_del_get_test() {
     CHK_Z(verify_store(store, committed_model));
     CHK_Z(store.commit());
     CHK_Z(verify_store(store, model, {make_key(1), "z"}));
+    CHK_Z(verify_seq_tree(fops, store, model));
 
     // Uncommitted changes are discarded at close.
     CHK_Z(store.set(SizedBuf("z"), SizedBuf(), SizedBuf()));
     CHK_Z(store.del(SizedBuf(make_key(0))));
     CHK_Z(reopen(store));
     CHK_Z(verify_store(store, model, {make_key(1), "z"}));
+    CHK_Z(verify_seq_tree(fops, store, model));
     return 0;
 }
 
@@ -457,6 +582,7 @@ int multi_level_test() {
         }
         CHK_Z(store.commit());
         CHK_Z(verify_store(store, model));
+        CHK_Z(verify_seq_tree(fops, store, model));
 
         // A new store instance on the same file.
         PackedBtreeStore store2(opt);
@@ -853,18 +979,20 @@ int invalid_marker_test() {
     uint64_t marker_offset = store.getLastMarkerOffset();
     uint64_t root_offset =
         read_u64(file.data() + marker_offset + MARKER_ROOTS_POS);
+    uint64_t seq_root_offset =
+        read_u64(file.data() + marker_offset + MARKER_ROOTS_POS + 8);
     CHK_Z(store.close());
     std::vector<uint8_t> file_copy = file;
 
     // Valid CRC, but unknown version. It should not fall back to an older
     // marker.
-    write_marker(file, marker_offset, 1, 2, {root_offset});
+    write_marker(file, marker_offset, 1, 2, {root_offset, seq_root_offset});
     CHK_EQ(PackedBtreeStatus::UNSUPPORTED_VERSION,
            store.open(FILE_NAME).getValue());
     CHK_FALSE(store.isOpened());
 
     // Different number of trees.
-    write_marker(file, marker_offset, 0, 2, {root_offset, root_offset});
+    write_marker(file, marker_offset, 0, 2, {root_offset});
     CHK_EQ(PackedBtreeStatus::CORRUPTED_MARKER,
            store.open(FILE_NAME).getValue());
     write_marker(file, marker_offset, 0, 2, {});
@@ -872,7 +1000,7 @@ int invalid_marker_test() {
            store.open(FILE_NAME).getValue());
 
     // Reserved bytes are ignored.
-    write_marker(file, marker_offset, 0, 2, {root_offset});
+    write_marker(file, marker_offset, 0, 2, {root_offset, seq_root_offset});
     file[marker_offset + MARKER_SIZE - 1] = 0xab;
     RwSerializer rws(file.data() + marker_offset, MARKER_SIZE);
     rws.pos(4);
@@ -883,10 +1011,14 @@ int invalid_marker_test() {
     CHK_Z(store.close());
 
     // Root offset pointing to a wrong place.
-    write_marker(file, marker_offset, 0, 2, {root_offset + 1});
+    write_marker(file, marker_offset, 0, 2,
+                 {root_offset + 1, seq_root_offset});
     CHK_EQ(PackedBtreeStatus::INVALID_MAGIC,
            store.open(FILE_NAME).getValue());
-    write_marker(file, marker_offset, 0, 2, {file.size()});
+    write_marker(file, marker_offset, 0, 2, {file.size(), seq_root_offset});
+    CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
+           store.open(FILE_NAME).getValue());
+    write_marker(file, marker_offset, 0, 2, {root_offset, file.size()});
     CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
            store.open(FILE_NAME).getValue());
     CHK_FALSE(store.isOpened());
@@ -903,6 +1035,147 @@ int invalid_marker_test() {
     file = file_copy;
     CHK_Z(store.open(FILE_NAME));
     CHK_Z(verify_store(store, model_a));
+    return 0;
+}
+
+int seq_tree_test() {
+    MemFileOps fops;
+    PackedBtreeStore store(make_options(fops, 256));
+    CHK_Z(store.open(FILE_NAME));
+
+    Model model;
+    for (size_t ii = 0; ii < 300; ++ii) {
+        CHK_Z(set_model(store, model, make_key(ii),
+                        MetaValue{0, "m", std::to_string(ii)}));
+    }
+    CHK_Z(store.commit());
+    SeqTree seq_tree_a;
+    CHK_Z(verify_seq_tree(fops, store, model, &seq_tree_a));
+    uint64_t seq_num_a = store.getLastSeqNum();
+
+    // Overwrite, remove, remove and set again, and set twice. Nodes are
+    // rewritten and split, but other records stay where they were.
+    for (size_t ii = 0; ii < 300; ii += 10) {
+        CHK_Z(set_model(store, model, make_key(ii),
+                        MetaValue{0, "", std::string(ii % 50, 'x')}));
+    }
+    for (size_t ii = 5; ii < 300; ii += 10) {
+        CHK_Z(store.del(SizedBuf(make_key(ii))));
+        model.erase(make_key(ii));
+    }
+    for (size_t ii = 1; ii < 300; ii += 10) {
+        CHK_Z(store.del(SizedBuf(make_key(ii))));
+        CHK_Z(set_model(store, model, make_key(ii), MetaValue{0, "", "a"}));
+        CHK_Z(set_model(store, model, make_key(ii), MetaValue{0, "", "b"}));
+    }
+    // New keys, which are removed again.
+    for (size_t ii = 1000; ii < 1100; ++ii) {
+        CHK_Z(store.set(SizedBuf(make_key(ii)), SizedBuf(), SizedBuf()));
+        if (ii % 2) continue;
+        CHK_Z(store.del(SizedBuf(make_key(ii))));
+    }
+    for (size_t ii = 1001; ii < 1100; ii += 2) {
+        CHK_Z(store.del(SizedBuf(make_key(ii))));
+    }
+    CHK_Z(store.commit());
+
+    SeqTree seq_tree_b;
+    CHK_Z(verify_seq_tree(fops, store, model, &seq_tree_b));
+    size_t num_kept = 0;
+    for (auto& entry: seq_tree_b) {
+        auto prev = seq_tree_a.find(entry.first);
+        if (prev == seq_tree_a.end()) {
+            CHK_GT(entry.first, seq_num_a);
+            continue;
+        }
+        CHK_TRUE(prev->second == entry.second);
+        num_kept++;
+    }
+    CHK_EQ((size_t)300 - 30 * 3, num_kept);
+
+    // Nothing to commit.
+    uint64_t marker_offset = store.getLastMarkerOffset();
+    CHK_Z(store.commit());
+    CHK_EQ(marker_offset, store.getLastMarkerOffset());
+
+    CHK_Z(reopen(store));
+    CHK_Z(verify_seq_tree(fops, store, model));
+
+    // Remove all.
+    for (auto& entry: model) CHK_Z(store.del(SizedBuf(entry.first)));
+    model.clear();
+    CHK_Z(store.commit());
+    CHK_Z(verify_seq_tree(fops, store, model));
+    return 0;
+}
+
+int seq_tree_failure_test() {
+    MemFileOps fops;
+    PackedBtreeStore store(make_options(fops, 256));
+    CHK_Z(store.open(FILE_NAME));
+
+    Model committed_model;
+    for (size_t ii = 0; ii < 300; ++ii) {
+        CHK_Z(set_model(store, committed_model, make_key(ii * 2),
+                        MetaValue{0, "", std::to_string(ii)}));
+    }
+    CHK_Z(store.commit());
+    CHK_Z(reopen(store));
+
+    // Fail at each write of commit (the key tree, the sequence number tree,
+    // and the marker), or each read of commit (the sequence number tree
+    // nodes to apply the changes to). Then modify keys of both the
+    // committed and the failed ones before the retry.
+    for (bool fail_reads: {false, true}) {
+        size_t& before_failure = fail_reads ? fops.readsBeforeFailure
+                                            : fops.writesBeforeFailure;
+        size_t num_failures = 0;
+        for (size_t ii = 0; ; ++ii) {
+            Model model = committed_model;
+            for (size_t jj = 0; jj < 50; ++jj) {
+                size_t idx = (ii * 50 + jj) * 7 % 1000;
+                CHK_Z(set_model(store, model, make_key(idx),
+                                MetaValue{0, "m", "v"}));
+            }
+
+            before_failure = ii;
+            PackedBtreeStatus s = store.commit();
+            before_failure = SIZE_MAX;
+            if (s) {
+                CHK_Z(verify_seq_tree(fops, store, model));
+                committed_model = model;
+                CHK_Z(reopen(store));
+                break;
+            }
+            CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
+            num_failures++;
+
+            // Remove some keys, and overwrite some others.
+            size_t cnt = 0;
+            for (auto it = model.begin(); it != model.end(); ++cnt) {
+                if (cnt % 7 == 0) {
+                    CHK_Z(store.del(SizedBuf(it->first)));
+                    it = model.erase(it);
+                    continue;
+                }
+                if (cnt % 5 == 0) {
+                    CHK_Z(set_model(store, model, it->first,
+                                    MetaValue{0, "", "retry"}));
+                }
+                ++it;
+            }
+
+            CHK_Z(store.commit());
+            CHK_Z(verify_store(store, model));
+            CHK_Z(verify_seq_tree(fops, store, model));
+            committed_model = model;
+            CHK_Z(reopen(store));
+            CHK_Z(verify_seq_tree(fops, store, committed_model));
+        }
+        // Writes: key tree, sequence number tree, and the marker.
+        // Reads: a path of the sequence number tree, at least.
+        CHK_GTEQ(num_failures, (size_t)2);
+    }
     return 0;
 }
 
@@ -988,6 +1261,7 @@ int write_failure_test() {
                 committed_model = model;
                 CHK_Z(reopen(store));
                 CHK_Z(verify_store(store, committed_model));
+                CHK_Z(verify_seq_tree(fops, store, committed_model));
                 break;
             }
             CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
@@ -1001,6 +1275,7 @@ int write_failure_test() {
             }
             CHK_Z(reopen(store));
             CHK_Z(verify_store(store, committed_model));
+            CHK_Z(verify_seq_tree(fops, store, committed_model));
         }
         // Including the marker.
         CHK_GTEQ(num_failures, (size_t)3);
@@ -1063,6 +1338,7 @@ int sync_failure_test() {
     CHK_Z(reopen(store));
     CHK_GT(store.getLastMarkerOffset(), marker_c);
     CHK_Z(verify_store(store, model_d));
+    CHK_Z(verify_seq_tree(fops, store, model_d));
     return 0;
 }
 
@@ -1160,11 +1436,13 @@ int random_ops_test() {
         committed_model = model;
         committed_seq_num = store.getLastSeqNum();
         CHK_Z(verify_store(store, committed_model));
+        CHK_Z(verify_seq_tree(fops, store, committed_model));
 
         if ((ii + 1) % 4000 == 0) {
             CHK_Z(reopen(store));
             CHK_EQ(committed_seq_num, store.getLastSeqNum());
             CHK_Z(verify_store(store, committed_model));
+            CHK_Z(verify_seq_tree(fops, store, committed_model));
         }
     }
     CHK_GT(num_retries, (size_t)0);
@@ -1226,6 +1504,8 @@ int main(int argc, char** argv) {
     ts.doTest("seq num test", seq_num_test);
     ts.doTest("backward scan test", backward_scan_test);
     ts.doTest("invalid marker test", invalid_marker_test);
+    ts.doTest("seq tree test", seq_tree_test);
+    ts.doTest("seq tree failure test", seq_tree_failure_test);
     ts.doTest("read failure test", read_failure_test);
     ts.doTest("write failure test", write_failure_test);
     ts.doTest("sync failure test", sync_failure_test);

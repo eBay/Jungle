@@ -116,6 +116,15 @@ public:
         uint64_t rootOffset;
     };
 
+    // Location of a record in the file.
+    struct RecordLocation {
+        uint64_t seqNum;
+        // Offset of the terminal node.
+        uint64_t nodeOffset;
+        // Index of the record in the node.
+        size_t idx;
+    };
+
     /**
      * Create an empty tree, which has an empty root node (height 1)
      * in memory. It is appended at the first `commit()`.
@@ -161,16 +170,30 @@ public:
      * Insert the key if it does not exist, or update it otherwise
      * (replacing both meta and value), with a single traversal.
      * Then split nodes if needed.
+     *
+     * @param[out] modified_out True if the key has been modified, even if
+     *                          it fails after that (e.g., by split).
+     *                          Can be `nullptr`.
+     * @param[out] prev_seq_num_out If the key has been modified, the
+     *                              sequence number of the key before that,
+     *                              or 0 if the key did not exist.
+     *                              Can be `nullptr`.
      */
     PackedBtreeStatus upsert(const SizedBuf& key,
                              uint64_t seq_num,
                              const SizedBuf& meta,
-                             const SizedBuf& value);
+                             const SizedBuf& value,
+                             bool* modified_out = nullptr,
+                             uint64_t* prev_seq_num_out = nullptr);
 
     /**
      * Same as `PackedBtreeNode::remove()`, on the terminal node of the key.
+     *
+     * @param[out] prev_seq_num_out Sequence number of the removed key.
+     *                              Can be `nullptr`.
      */
-    PackedBtreeStatus remove(const SizedBuf& key);
+    PackedBtreeStatus remove(const SizedBuf& key,
+                             uint64_t* prev_seq_num_out = nullptr);
 
     /**
      * Find the given key in the last commit, for readers.
@@ -206,8 +229,15 @@ public:
      * If it fails, the header is not changed and all uncommitted changes
      * are kept, so that it can be retried. Nodes appended so far are
      * left unreferenced.
+     *
+     * @param[out] new_records_out If given, the locations of the records in
+     *                             the appended terminal nodes whose sequence
+     *                             numbers are bigger than `after_seq_num`.
+     *                             Set only if it succeeds.
      */
-    PackedBtreeStatus commit();
+    PackedBtreeStatus commit(std::vector<RecordLocation>* new_records_out
+                                 = nullptr,
+                             uint64_t after_seq_num = 0);
 
     /**
      * Iterator over the last commit of the tree, in key order.
@@ -387,7 +417,10 @@ private:
     PackedBtreeStatus growRoot(std::unique_ptr<MemNode> right,
                                const std::string& middle_key);
 
-    PackedBtreeStatus commitNode(MemNode& mem_node, uint64_t& offset_out);
+    PackedBtreeStatus commitNode(MemNode& mem_node,
+                                 uint64_t after_seq_num,
+                                 std::vector<RecordLocation>* new_records,
+                                 uint64_t& offset_out);
 
     PackedBtreeStatus readChild(const PackedBtreeNode& parent,
                                 uint64_t offset,

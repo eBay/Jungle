@@ -167,7 +167,8 @@ int rw_serializer_uvar_test() {
     }
     size_t total = ww.pos();
 
-    // Same format as nukvcore's `putUVar()`.
+    // 1-byte length, and then the value in big endian without leading
+    // zero bytes.
     CHK_EQ(0x00, (int)buf[0]);
     CHK_EQ(0x01, (int)buf[1]);
     CHK_EQ(0x01, (int)buf[2]);

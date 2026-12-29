@@ -300,23 +300,31 @@ PackedBtreeStatus PackedBtree::update(const SizedBuf& key,
 PackedBtreeStatus PackedBtree::upsert(const SizedBuf& key,
                                       uint64_t seq_num,
                                       const SizedBuf& meta,
-                                      const SizedBuf& value)
+                                      const SizedBuf& value,
+                                      bool* modified_out,
+                                      uint64_t* prev_seq_num_out)
 {
+    if (modified_out) *modified_out = false;
+
     std::vector<PathStep> path;
     PackedBtreeStatus s = findTerminal(key, path);
     if (!s) return s;
 
     PackedBtreeNode& node = path.back().memNode->node;
-    s = node.getLatest(key, nullptr, nullptr, nullptr);
+    uint64_t prev_seq_num = 0;
+    s = node.getLatest(key, &prev_seq_num, nullptr, nullptr);
     bool exists = s.ok();
     if (exists) {
         s = node.update(key, seq_num, &meta, &value);
     } else if (s == PackedBtreeStatus::KEY_NOT_FOUND) {
+        prev_seq_num = 0;
         s = node.insert(key, seq_num, meta, value);
     }
     if (!s) return s;
 
     markDirty(path);
+    if (modified_out) *modified_out = true;
+    if (prev_seq_num_out) *prev_seq_num_out = prev_seq_num;
     if (!exists) {
         s = lowerSepKeys(path, key);
         if (!s) return s;
@@ -324,15 +332,22 @@ PackedBtreeStatus PackedBtree::upsert(const SizedBuf& key,
     return splitIfNeeded(path);
 }
 
-PackedBtreeStatus PackedBtree::remove(const SizedBuf& key) {
+PackedBtreeStatus PackedBtree::remove(const SizedBuf& key,
+                                      uint64_t* prev_seq_num_out)
+{
     std::vector<PathStep> path;
     PackedBtreeStatus s = findTerminal(key, path);
     if (!s) return s;
 
-    s = path.back().memNode->node.remove(key);
+    PackedBtreeNode& node = path.back().memNode->node;
+    uint64_t prev_seq_num = 0;
+    s = node.getLatest(key, &prev_seq_num, nullptr, nullptr);
+    if (!s) return s;
+    s = node.remove(key);
     if (!s) return s;
 
     markDirty(path);
+    if (prev_seq_num_out) *prev_seq_num_out = prev_seq_num;
     return PackedBtreeStatus::OK;
 }
 
@@ -401,13 +416,17 @@ PackedBtreeStatus PackedBtree::readChildAt(const PackedBtreeNode& parent,
     return readChild(parent, offset, child_out);
 }
 
-PackedBtreeStatus PackedBtree::commitNode(MemNode& mem_node,
-                                          uint64_t& offset_out)
+PackedBtreeStatus PackedBtree::commitNode(
+    MemNode& mem_node,
+    uint64_t after_seq_num,
+    std::vector<RecordLocation>* new_records,
+    uint64_t& offset_out)
 {
     // Children first, to reflect their new offsets in this node.
     for (auto& entry: mem_node.dirtyChildren) {
         uint64_t child_offset = 0;
-        PackedBtreeStatus s = commitNode(*entry.second, child_offset);
+        PackedBtreeStatus s = commitNode(*entry.second, after_seq_num,
+                                         new_records, child_offset);
         if (!s) return s;
 
         uint8_t buf[MAX_OFFSET_SIZE];
@@ -420,16 +439,38 @@ PackedBtreeStatus PackedBtree::commitNode(MemNode& mem_node,
     SizedBuf encoded;
     PackedBtreeStatus s = mem_node.node.encode(encoded);
     if (!s) return s;
-    return opt.fileOps->append(encoded, offset_out);
+    s = opt.fileOps->append(encoded, offset_out);
+    if (!s) return s;
+
+    if (!new_records || mem_node.node.getHeight() > 1) {
+        return PackedBtreeStatus::OK;
+    }
+    for (size_t ii = 0; ii < mem_node.node.getNumBinaryKeys(); ++ii) {
+        uint64_t seq_num = 0;
+        s = mem_node.node.getAt(ii, nullptr, &seq_num, nullptr, nullptr);
+        if (!s) return s;
+        if (seq_num > after_seq_num) {
+            new_records->push_back(RecordLocation{seq_num, offset_out, ii});
+        }
+    }
+    return PackedBtreeStatus::OK;
 }
 
-PackedBtreeStatus PackedBtree::commit() {
+PackedBtreeStatus PackedBtree::commit(
+    std::vector<RecordLocation>* new_records_out,
+    uint64_t after_seq_num)
+{
+    if (new_records_out) new_records_out->clear();
     if (!rootDirty) return PackedBtreeStatus::OK;
 
     // If it fails in the middle, children committed so far remain in
-    // memory, and are appended again at the next commit.
+    // memory, and are appended again at the next commit. Their records
+    // are collected again too, at their new locations.
     uint64_t root_offset = INVALID_OFFSET;
-    PackedBtreeStatus s = commitNode(*root, root_offset);
+    std::vector<RecordLocation> new_records;
+    PackedBtreeStatus s =
+        commitNode(*root, after_seq_num,
+                   new_records_out ? &new_records : nullptr, root_offset);
     if (!s) return s;
 
     // Make the new root visible to readers.
@@ -442,6 +483,7 @@ PackedBtreeStatus PackedBtree::commit() {
     root->dirtyChildren.clear();
     header.rootOffset = root_offset;
     rootDirty = false;
+    if (new_records_out) *new_records_out = std::move(new_records);
     return PackedBtreeStatus::OK;
 }
 

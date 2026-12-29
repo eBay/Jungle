@@ -31,6 +31,7 @@ Packed B+tree is Jungle's own append-only B+tree. It is being developed as an al
   * [Store options](#store-options)
   * [Store APIs](#store-apis)
   * [Sequence numbers](#sequence-numbers)
+  * [Sequence number tree](#sequence-number-tree)
   * [Store commit](#store-commit)
   * [Open](#open)
   * [Store iterator](#store-iterator)
@@ -60,6 +61,7 @@ The work is being done in steps.
 | Node split | Done |
 | Store (`PackedBtreeStore`): file layout, commit marker, and open | Done |
 | Iterator (`PackedBtree::Iterator`, `PackedBtreeStore::Iterator`): key order, on a snapshot of the last commit | Done |
+| Sequence number tree (`SEQ_TREE`): updated at commit | Done |
 | Iterator by sequence number | Not started |
 | Integration with table files | Not started |
 
@@ -103,7 +105,7 @@ Each tuple (key length and key exclude the common prefix):
 | Meta | meta length |
 | Value | value length |
 
-UVar is the same format as `putUVar()` of nukvcore's `storage_engine_buffer.h`: a 1-byte length `L` followed by `L` bytes of the value in big endian, without leading zero bytes.
+UVar is a 1-byte length `L` followed by `L` bytes of the value in big endian, without leading zero bytes.
 
 ```
 0x0    -> 0x00
@@ -349,10 +351,10 @@ For the writer:
 | `open(root_offset)` | Read the root node at the given offset, and discard all uncommitted changes. If reading fails, nothing is changed. |
 | `getHeader()` | The header, which has the root offset of the last commit. |
 | `getHeight()` | The height of the root node. |
-| `insert()`, `update()`, `remove()` | Same as the node APIs, on the terminal node of the key. `insert()` and `update()` then split nodes if needed (see [Split](#split)). |
-| `upsert(key, seq_num, meta, value)` | Insert the key if it does not exist, or update it (both meta and value) otherwise, with a single traversal. Then split nodes if needed. Same as `insert()` or `update()` otherwise, including lowering separator keys for a new key. |
+| `insert()`, `update()`, `remove()` | Same as the node APIs, on the terminal node of the key. `insert()` and `update()` then split nodes if needed (see [Split](#split)). `remove()` optionally returns the sequence number of the removed key (`prev_seq_num_out`). |
+| `upsert(key, seq_num, meta, value, modified_out*, prev_seq_num_out*)` | Insert the key if it does not exist, or update it (both meta and value) otherwise, with a single traversal. Then split nodes if needed. Same as `insert()` or `update()` otherwise, including lowering separator keys for a new key. If the key has been modified, `modified_out` is set to true even if it fails after that (e.g., by split), and `prev_seq_num_out` is set to the sequence number of the key before that (`0` if it did not exist). |
 | `get(key, seq_num_out*, meta_out*, value_out*)` | For readers. Find the key in the last commit, without uncommitted changes. Returns `KEY_NOT_FOUND` if never committed. Meta and value are copied into newly allocated `SizedBuf`s, since the node is freed on return. The caller should free them (`SizedBuf::free()` or `SizedBuf::Holder`). |
-| `commit()` | See [Commit](#commit). |
+| `commit(new_records_out*, after_seq_num)` | See [Commit](#commit). |
 
 Errors from `PackedBtreeFileOps` are returned as they are. `PackedBtree` is not thread-safe.
 
@@ -392,11 +394,13 @@ Since it is copy-on-write, unmodified subtrees are shared with the previous root
 
 If any step fails, the header is not changed and all in-memory nodes are kept, so that no change is lost and `commit()` can be retried. Nodes appended before the failure are left unreferenced, and children already appended are appended again at the retry.
 
+If `new_records_out` is given, `commit()` also returns the location (`RecordLocation`: sequence number, offset of the terminal node, and index in the node) of each record whose sequence number is bigger than `after_seq_num`, among the terminal nodes appended. They are collected after each terminal node is appended, and returned only if the commit succeeds. Since the retry appends all dirty nodes again, it collects them again at their new locations.
+
 #### [Iterator](#contents)
 
 `PackedBtree::Iterator` iterates the keys of a tree in key order. It has the same API and behavior as `TableFile::Iterator` by key, except for the parameters: it takes a `PackedBtree` instead of a `DB` and `TableFile`, and returns key, sequence number, meta, and value instead of a `Record`.
 
-A tree only knows its keys, so the tree iterator has only `init()` and `seek()` by key. Iteration by sequence number (`initSN()` and `seekSN()`) belongs to [`PackedBtreeStore::Iterator`](#store-iterator), which will use a sequence number tree, whose keys are sequence numbers.
+A tree only knows its keys, so the tree iterator has only `init()` and `seek()` by key. Iteration by sequence number (`initSN()` and `seekSN()`) belongs to [`PackedBtreeStore::Iterator`](#store-iterator), which will use the [sequence number tree](#sequence-number-tree), whose keys are sequence numbers.
 
 It is a snapshot of the last commit at `init()`:
 
@@ -433,7 +437,7 @@ Differences from `TableFile::Iterator`, all of which are corner cases of the For
 
 `PackedBtreeStore` is a file of Packed B+trees.
 
-* A store can have multiple trees in a single file, e.g., a key tree and a sequence number tree. Currently it has only one, the key tree (`KEY_TREE`), but the file format already has room for more (`NUM_TREES`).
+* A store has multiple trees in a single file (`NUM_TREES`): the key tree (`KEY_TREE`), and the [sequence number tree](#sequence-number-tree) (`SEQ_TREE`).
 * It assigns sequence numbers. See [Sequence numbers](#sequence-numbers).
 * It accesses the file through Jungle's `FileOps` ([fileops_base.h](../src/fileops_base.h)), and gives the trees its own `PackedBtreeFileOps` that wraps it.
 * At each commit, after all dirty nodes are appended, it appends a *marker* that has the last sequence number and the root offsets of all trees. When the file is opened, the trees are opened from the last marker.
@@ -465,11 +469,11 @@ All integers are encoded in big endian.
 | CRC32 | 4 bytes | `crc32_8()` of the rest of the marker (from offset 8 to 511), including the reserved bytes. |
 | Format version | 1 byte | Currently `0` (`MARKER_FORMAT_VERSION`). |
 | Last sequence number | 8 bytes | The last sequence number assigned by `set()`. `0` if never assigned. |
-| Number of trees (`T`) | 1 byte | Currently `1` (`NUM_TREES`). |
+| Number of trees (`T`) | 1 byte | Currently `2` (`NUM_TREES`). |
 | Root offsets | 8 bytes × `T` | Offset of the root node of each tree, in the order of `TreeId` (`KEY_TREE` first). |
 | Reserved | The rest | Written as zero, and ignored by the decoder. |
 
-Fixed-size fields come before the root offsets, so that their positions do not depend on the number of trees. The reserved bytes (up to 486 bytes with a single tree) are for attributes to be added later. A new attribute that older versions can ignore goes there without changing the format version; otherwise, the format version is increased.
+Fixed-size fields come before the root offsets, so that their positions do not depend on the number of trees. The reserved bytes (478 bytes with two trees) are for attributes to be added later. A new attribute that older versions can ignore goes there without changing the format version; otherwise, the format version is increased.
 
 A marker is verified as follows:
 
@@ -493,9 +497,9 @@ A marker is verified as follows:
 | `PackedBtreeStore(options)` | Create a store, not opened yet. |
 | `open(path)` | Open the file, creating it if it does not exist. See [Open](#open). Returns `ALREADY_OPENED` if already opened. If it fails, the store is not opened. |
 | `close()` | Close the file. Uncommitted changes are discarded. Also called by the destructor. |
-| `set(key, meta, value, seq_num_out*)` | `PackedBtree::upsert()` on the key tree, with the next sequence number (the last one + 1), returned through `seq_num_out` if given. Returns `INVALID_SEQNUM` if the last one is `UINT64_MAX`. |
+| `set(key, meta, value, seq_num_out*)` | `PackedBtree::upsert()` on the key tree, with the next sequence number (the last one + 1), returned through `seq_num_out` if given. Returns `INVALID_SEQNUM` if the last one is `UINT64_MAX`. The sequence number tree is not modified. |
 | `set(key, seq_num, meta, value)` | Same, but with the given sequence number. Returns `INVALID_SEQNUM` if it is equal to or smaller than the last one. |
-| `del(key)` | `PackedBtree::remove()` on the key tree. Returns `KEY_NOT_FOUND` if the key does not exist. |
+| `del(key)` | `PackedBtree::remove()` on the key tree. Returns `KEY_NOT_FOUND` if the key does not exist. The sequence number tree is not modified. |
 | `get(key, seq_num_out*, meta_out*, value_out*)` | `PackedBtree::get()` on the key tree: finds the key in the last commit, and meta and value are newly allocated. |
 | `commit()` | See [Store commit](#store-commit). |
 | `getLastMarkerOffset()` | Offset of the last marker, written by `commit()` or found by `open()`. `INVALID_OFFSET` if there is no marker yet. |
@@ -509,22 +513,44 @@ The store keeps a counter, the last sequence number assigned by `set()`:
 
 * Without a sequence number, `set()` assigns the last one + 1. The first one is `1`.
 * With a sequence number, it should be bigger than the last one, and then it becomes the last one. Gaps are allowed. Otherwise, `INVALID_SEQNUM` is returned. Hence `0` is never valid.
-* The counter is updated only if `set()` succeeds.
+* The counter is updated only if `set()` modifies the key tree. It can happen even if `set()` fails after the modification (e.g., by split), as the record has the sequence number.
 * `del()` does not take a sequence number.
 
 The counter is saved in the marker at each commit, and restored from the last marker at `open()` (`0` for a new file). Hence sequence numbers assigned after the last commit are lost along with the uncommitted changes, and are assigned again.
 
+#### [Sequence number tree](#contents)
+
+The sequence number tree has the location of the record of each sequence number in the key tree:
+
+| Field | Content |
+|---|---|
+| Key | Sequence number in UVar. Since the length byte comes first, keys are in the order of sequence numbers. |
+| Sequence number | `0` |
+| Meta | Empty |
+| Value | Offset of the terminal node of the key tree in UVar, followed by the index of the record in the node in UVar. |
+
+Only the key tree is modified by `set()` and `del()`, and the sequence number tree is updated at commit. Since the file is append-only, a record stays where it was until it is overwritten or removed, even if its terminal node is rewritten or split by other keys. Hence only the following are updated:
+
+* **New records**: the records whose sequence numbers are bigger than the last sequence number at the last commit of the key tree (`keyCommittedSeqNum`). Their locations are returned by the commit of the key tree.
+* **Overwritten or removed records**: `set()` and `del()` get the previous sequence number of the key from the key tree. If it is equal to or smaller than `keyCommittedSeqNum`, the record has been committed to the key tree, so its sequence number is removed. Otherwise, it has never been in the sequence number tree.
+
+The changes are kept in memory (`pendingSeqChanges`, by sequence number: the value to set, or removal) until the sequence number tree is committed. Applying them more than once has the same result, so that they are applied again if the commit fails at any step. Removing a sequence number that does not exist is ignored: e.g., a record committed to the key tree and then overwritten before the sequence number tree is committed.
+
+Old nodes referred to only by the sequence number tree are reclaimed by compaction, which rewrites both trees.
+
 #### [Store commit](#contents)
 
-1. Commit all trees (see [Commit](#commit)), which appends their dirty nodes.
-2. If the last sequence number and the root offsets of all trees are the same as the last marker, stop here: nothing has been modified.
-3. `fsync()`, so that the nodes are durable before the marker pointing to them.
-4. Write the zero padding and the marker at once.
-5. `fsync()`, so that the commit is durable.
+1. Commit the key tree (see [Commit](#commit)), and add the locations of the new records to the pending changes.
+2. Apply the pending changes to the sequence number tree, and commit it. Then clear the pending changes.
+3. If the last sequence number and the root offsets of all trees are the same as the last marker, stop here: nothing has been modified.
+4. `fsync()`, so that the nodes are durable before the marker pointing to them.
+5. Write the zero padding and the marker at once.
+6. `fsync()`, so that the commit is durable.
 
 If any step fails, the commit can be retried:
 
 * The trees keep their uncommitted changes if their commits fail. Otherwise, they have already been committed, and the retry writes only the marker, since it is different from the last marker.
+* The pending changes are kept until the sequence number tree is committed, so that the retry applies them again, even if the key tree has already been committed.
 * If writing the marker fails, nothing after the last marker is used by `open()` (unless the marker itself has been written entirely, and only the `fsync()` after it failed).
 
 Note that `get()` sees a tree as soon as the tree is committed in step 1, even if a later step fails.
@@ -547,7 +573,7 @@ Anything after the last marker, e.g., an incomplete commit, is ignored and left 
 | API | Description |
 |---|---|
 | `init(store, start_key, end_key)` | `PackedBtree::Iterator::init()` on the key tree. Returns `NOT_OPENED` if the store is not opened. |
-| `initSN(store, min_seq, max_seq)`, `seekSN(seqnum, opt)` | Not implemented yet (`NOT_IMPLEMENTED`). They will use a sequence number tree. |
+| `initSN(store, min_seq, max_seq)`, `seekSN(seqnum, opt)` | Not implemented yet (`NOT_IMPLEMENTED`). They will use the [sequence number tree](#sequence-number-tree). |
 | Others | Same as `PackedBtree::Iterator`. Errors from `FileOps` are returned as `FILE_IO_ERROR`. |
 
 It is a snapshot of the last commit of the key tree at `init()`. Same as `get()`, it sees the key tree as soon as the tree is committed in step 1 of [Store commit](#store-commit), even if a later step fails.
@@ -584,4 +610,4 @@ Keys, metas, and values are not copied out by `RwSerializer::get()`. Instead, th
 | [tests/unit/packed_btree_node_test.cc](../tests/unit/packed_btree_node_test.cc) | Unit tests: byte-level format, basic and random operations against a model, lookups for readers and the writer, floor and first lookups, size estimation (exact without common prefix, and never underestimated), split, common prefix changes, corruption detection, decoding from a bigger buffer, height, node length, small/large node transition, and limits. |
 | [tests/unit/packed_btree_test.cc](../tests/unit/packed_btree_test.cc) | Unit tests with an in-memory `PackedBtreeFileOps`: empty tree, single node, a hand-built tree of height 3 (routing, dirty nodes kept in memory, commit cascade, old root snapshot), random operations against a model, readers seeing the last commit only (including after a failed commit), read and append failures at each step, corrupted non-terminal nodes, and split: ascending/descending/random inserts, cascading splits up to the root, split by update, records bigger than the max size, random operations with commit failures, and upsert (insert or update, lowering separator keys). After each commit, the tree is walked through the file to verify heights, that all keys of each child are within its separator key and the next one, node sizes, and all records. |
 | [tests/unit/packed_btree_iterator_test.cc](../tests/unit/packed_btree_iterator_test.cc) | Unit tests of `PackedBtree::Iterator` with an in-memory `PackedBtreeFileOps`: uninitialized and empty iterators, all combinations of ranges and seek keys on a single node (including the same results as `TableFile::Iterator`), forward and backward scans, seeks, and random moves against a model on a multi-level tree, empty terminal nodes (including an entire subtree), snapshot isolation from later modifications, commits, and reopen, read failures at each move with the cursor kept, and corrupted nodes. |
-| [tests/unit/packed_btree_store_test.cc](../tests/unit/packed_btree_store_test.cc) | Unit tests with an in-memory Jungle `FileOps` with fault injection (failed reads, partial writes, and failed `fsync()`): empty store, byte-level marker format, set/del/get, sequence number assignment (automatic and explicit, saved in the marker, lost if uncommitted), a multi-level tree across reopens, nodes bigger than the first read, backward scan over incomplete commits and corrupted markers, markers with an unknown version or a different number of trees, read failures at open and get, write and `fsync()` failures at each step of commit followed by a retry or a crash, random operations with commit failures and crashes, the store iterator (ranges, seeks, snapshot across commits and reopen, and read failures at init and each move with the cursor kept), and a real file with `FileOpsPosix`. |
+| [tests/unit/packed_btree_store_test.cc](../tests/unit/packed_btree_store_test.cc) | Unit tests with an in-memory Jungle `FileOps` with fault injection (failed reads, partial writes, and failed `fsync()`): empty store, byte-level marker format, set/del/get, sequence number assignment (automatic and explicit, saved in the marker, lost if uncommitted), a multi-level tree across reopens, nodes bigger than the first read, backward scan over incomplete commits and corrupted markers, markers with an unknown version or a different number of trees, read failures at open and get, write and `fsync()` failures at each step of commit followed by a retry or a crash, random operations with commit failures and crashes, the sequence number tree walked through the file (pointing to the latest record of each key, unchanged records kept at their old locations, and write and read failures at each step of commit followed by modifications and a retry), the store iterator (ranges, seeks, snapshot across commits and reopen, and read failures at init and each move with the cursor kept), and a real file with `FileOpsPosix`. |

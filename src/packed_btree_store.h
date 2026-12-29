@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <libjungle/sized_buf.h>
 
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -49,9 +50,18 @@ struct PackedBtreeStoreOptions {
 /**
  * A file of Packed B+trees.
  *
- * The store has one or more trees in a single file. Currently there is
- * only one tree, the key tree (`KEY_TREE`), but the file format allows
- * more trees (e.g., a sequence number tree) to be added.
+ * The store has two trees in a single file:
+ *   - Key tree (`KEY_TREE`): records by key.
+ *   - Sequence number tree (`SEQ_TREE`): the location of the record of each
+ *     sequence number in the key tree. Its key is the sequence number in
+ *     UVar, and its value is the offset of the terminal node and the
+ *     index of the record in the node, both in UVar.
+ *
+ * Only the key tree is modified by `set()` and `del()`, and the sequence
+ * number tree is updated at commit: new records get their locations, and
+ * the sequence numbers of overwritten or removed records are removed.
+ * Other records are not touched, as they stay where they were in the
+ * append-only file.
  *
  * The store assigns sequence numbers: each `set()` takes the last
  * sequence number + 1, or the given one which should be bigger than the
@@ -84,8 +94,9 @@ public:
 
     enum TreeId : size_t {
         KEY_TREE = 0,
+        SEQ_TREE = 1,
     };
-    static const size_t NUM_TREES = 1;
+    static const size_t NUM_TREES = 2;
 
     PackedBtreeStore(const PackedBtreeStoreOptions& options);
 
@@ -133,6 +144,9 @@ public:
      *
      * Returns `INVALID_SEQNUM` if it is equal to or smaller than the last
      * sequence number.
+     *
+     * The sequence number is consumed only if the key is modified, which
+     * can happen even if it fails after that (e.g., by split).
      */
     PackedBtreeStatus set(const SizedBuf& key,
                           uint64_t seq_num,
@@ -160,8 +174,9 @@ public:
                           SizedBuf* value_out);
 
     /**
-     * Commit all trees, sync the file, and append a marker that has the
-     * last sequence number and their root offsets. Then sync the file again.
+     * Commit the key tree, update and commit the sequence number tree,
+     * sync the file, and append a marker that has the last sequence number
+     * and their root offsets. Then sync the file again.
      *
      * Does nothing if nothing has been modified after the last marker.
      *
@@ -294,6 +309,10 @@ private:
 
     void createTrees();
 
+    void removeSeqNum(uint64_t seq_num);
+
+    PackedBtreeStatus applySeqChanges();
+
     PackedBtreeStoreOptions opt;
 
     FileHandle* fHandle;
@@ -314,6 +333,15 @@ private:
 
     // The last sequence number assigned, including uncommitted ones.
     uint64_t lastSeqNum;
+
+    // The last sequence number at the last commit of the key tree.
+    // Records with bigger sequence numbers are not committed yet.
+    uint64_t keyCommittedSeqNum;
+
+    // Changes to the sequence number tree, by sequence number: the value
+    // to set, or empty to remove. Kept until the sequence number tree is
+    // committed, so that they are applied again if the commit fails.
+    std::map<uint64_t, std::string> pendingSeqChanges;
 };
 
 } // namespace jungle
