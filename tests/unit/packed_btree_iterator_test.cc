@@ -397,15 +397,10 @@ int uninitialized_test() {
            itr.init(nullptr, SizedBuf(), SizedBuf()).getValue());
     CHK_EQ(PackedBtreeStatus::NOT_INITIALIZED, itr.next().getValue());
 
-    // Not implemented yet.
+    // Not initialized after close.
     MemFileOps fops;
     PackedBtree tree(make_options(fops));
-    CHK_EQ(PackedBtreeStatus::NOT_IMPLEMENTED,
-           itr.initSN(&tree, 0, UINT64_MAX).getValue());
     CHK_Z(itr.init(&tree, SizedBuf(), SizedBuf()));
-    CHK_EQ(PackedBtreeStatus::NOT_IMPLEMENTED, itr.seekSN(1).getValue());
-
-    // Not initialized after close.
     CHK_Z(itr.close());
     CHK_EQ(PackedBtreeStatus::NOT_INITIALIZED, itr.gotoBegin().getValue());
     return 0;

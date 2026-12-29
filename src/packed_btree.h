@@ -217,7 +217,7 @@ public:
      * never seen. It reads nodes from the file through the file operations
      * of the tree, so the tree should outlive the iterator.
      *
-     * Same API and behavior as `TableFile::Iterator`:
+     * The API and behavior are the same as `TableFile::Iterator` by key:
      *   - `init()` places the cursor at the first key in the range.
      *   - `next()` and `prev()` return `OUT_OF_RANGE` at the end, and the
      *     cursor stays where it was.
@@ -225,6 +225,10 @@ public:
      *     bigger than the given key, and if there is no such key, to the
      *     last key. `SMALLER` is the opposite.
      *   - `get()` returns `KEY_NOT_FOUND` if there is no key in the range.
+     *
+     * A tree only knows its keys, so iteration by sequence number
+     * (`initSN()` and `seekSN()`) is done by `PackedBtreeStore::Iterator`,
+     * on a tree whose keys are sequence numbers.
      *
      * Not thread-safe.
      */
@@ -248,13 +252,6 @@ public:
         PackedBtreeStatus init(PackedBtree* tree,
                                const SizedBuf& start_key,
                                const SizedBuf& end_key);
-
-        /**
-         * Iteration by sequence number. Not implemented yet.
-         */
-        PackedBtreeStatus initSN(PackedBtree* tree,
-                                 uint64_t min_seq,
-                                 uint64_t max_seq);
 
         /**
          * Get the key at the cursor. Returns `KEY_NOT_FOUND` if there is
@@ -296,11 +293,6 @@ public:
          * Returns `OUT_OF_RANGE` if there is no key in the range.
          */
         PackedBtreeStatus seek(const SizedBuf& key, SeekOption opt = GREATER);
-
-        /**
-         * Seek by sequence number. Not implemented yet.
-         */
-        PackedBtreeStatus seekSN(uint64_t seqnum, SeekOption opt = GREATER);
 
         PackedBtreeStatus gotoBegin();
 

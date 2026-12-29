@@ -243,7 +243,7 @@ Status codes:
 | `INVALID_SEQNUM` | (Store) The given sequence number is not bigger than the last one, or no more sequence numbers can be assigned. |
 | `OUT_OF_RANGE` | (Iterator) No more key to move to, or no key in the range. |
 | `NOT_INITIALIZED` | (Iterator) The iterator is not initialized. |
-| `NOT_IMPLEMENTED` | (Iterator) Not implemented yet: `initSN()` and `seekSN()`. |
+| `NOT_IMPLEMENTED` | (Store iterator) Not implemented yet: `initSN()` and `seekSN()`. |
 
 #### [Encode](#contents)
 
@@ -394,7 +394,9 @@ If any step fails, the header is not changed and all in-memory nodes are kept, s
 
 #### [Iterator](#contents)
 
-`PackedBtree::Iterator` iterates the keys of a tree in key order. It has the same API and behavior as `TableFile::Iterator`, except for the parameters: it takes a `PackedBtree` instead of a `DB` and `TableFile`, and returns key, sequence number, meta, and value instead of a `Record`.
+`PackedBtree::Iterator` iterates the keys of a tree in key order. It has the same API and behavior as `TableFile::Iterator` by key, except for the parameters: it takes a `PackedBtree` instead of a `DB` and `TableFile`, and returns key, sequence number, meta, and value instead of a `Record`.
+
+A tree only knows its keys, so the tree iterator has only `init()` and `seek()` by key. Iteration by sequence number (`initSN()` and `seekSN()`) belongs to [`PackedBtreeStore::Iterator`](#store-iterator), which will use a sequence number tree, whose keys are sequence numbers.
 
 It is a snapshot of the last commit at `init()`:
 
@@ -410,16 +412,14 @@ The tree should outlive the iterator. `PackedBtree::Iterator` is not thread-safe
 | API | Description |
 |---|---|
 | `init(tree, start_key, end_key)` | Iterate the keys in [`start_key`, `end_key`] (both inclusive) of the last commit, and place the cursor at the first key. Empty `start_key` or `end_key` means no bound. If reading a node fails, the error is returned and the iterator is not initialized. |
-| `initSN(tree, min_seq, max_seq)` | Not implemented yet (`NOT_IMPLEMENTED`). |
 | `get(key_out*, seq_num_out*, meta_out*, value_out*)` | The key at the cursor. Key, meta, and value are newly allocated, same as `PackedBtree::get()`. Any output can be `nullptr`. Returns `KEY_NOT_FOUND` if there is no key in the range. |
 | `getMeta(key_out*, seq_num_out*, meta_out*, value_size_out*)` | Same as `get()`, but returns the value size instead of the value. Unlike `TableFile::Iterator`, there is no offset output, since a record does not have its own offset. |
 | `next()`, `prev()` | Move the cursor to the next or previous key. Returns `OUT_OF_RANGE` if there is no more key in the range, and the cursor stays where it was. |
 | `seek(key, opt)` | `GREATER` (default): the smallest key equal to or bigger than `key`, or the last key if there is no such key. `SMALLER`: the largest key equal to or smaller than `key`, or the first key if there is no such key. Empty `key` is the same as `gotoBegin()`. Returns `OUT_OF_RANGE` if there is no key in the range. |
-| `seekSN(seqnum, opt)` | Not implemented yet (`NOT_IMPLEMENTED`). |
 | `gotoBegin()`, `gotoEnd()` | Move the cursor to the first or last key. `OK` even if there is no key in the range. |
 | `close()` | Release the snapshot. Also called by the destructor. |
 
-All APIs except `init()`, `initSN()`, and `close()` return `NOT_INITIALIZED` if the iterator is not initialized. If reading a node fails during a move, the error (from `PackedBtreeFileOps`, or `CORRUPTED_NODE`) is returned, and the cursor stays where it was, so that the move can be retried.
+All APIs except `init()` and `close()` return `NOT_INITIALIZED` if the iterator is not initialized. If reading a node fails during a move, the error (from `PackedBtreeFileOps`, or `CORRUPTED_NODE`) is returned, and the cursor stays where it was, so that the move can be retried.
 
 Differences from `TableFile::Iterator`, all of which are corner cases of the ForestDB iterator:
 
@@ -542,7 +542,7 @@ Anything after the last marker, e.g., an incomplete commit, is ignored and left 
 
 #### [Store iterator](#contents)
 
-`PackedBtreeStore::Iterator` is the iterator of the store, which corresponds to `TableFile::Iterator`. It has the same APIs as [`PackedBtree::Iterator`](#iterator), except that `init()` and `initSN()` take a `PackedBtreeStore`:
+`PackedBtreeStore::Iterator` is the iterator of the store, which corresponds to `TableFile::Iterator`. It has the APIs of [`PackedBtree::Iterator`](#iterator), with `init()` taking a `PackedBtreeStore`, plus `initSN()` and `seekSN()` for iteration by sequence number:
 
 | API | Description |
 |---|---|

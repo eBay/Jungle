@@ -95,16 +95,6 @@ PackedBtreeStatus PackedBtree::Iterator::init(PackedBtree* btree,
     return PackedBtreeStatus::OK;
 }
 
-PackedBtreeStatus PackedBtree::Iterator::initSN(PackedBtree* btree,
-                                                uint64_t min_seq,
-                                                uint64_t max_seq)
-{
-    (void)btree;
-    (void)min_seq;
-    (void)max_seq;
-    return PackedBtreeStatus::NOT_IMPLEMENTED;
-}
-
 PackedBtreeStatus PackedBtree::Iterator::descend(Path& path,
                                                  const SizedBuf* key,
                                                  bool forward)
@@ -340,14 +330,6 @@ PackedBtreeStatus PackedBtree::Iterator::seek(const SizedBuf& key,
     }
     if (!found) return PackedBtreeStatus::OUT_OF_RANGE;
     return PackedBtreeStatus::OK;
-}
-
-PackedBtreeStatus PackedBtree::Iterator::seekSN(uint64_t seqnum,
-                                                SeekOption opt)
-{
-    (void)seqnum;
-    (void)opt;
-    return PackedBtreeStatus::NOT_IMPLEMENTED;
 }
 
 PackedBtreeStatus PackedBtree::Iterator::gotoBegin() {
