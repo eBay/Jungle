@@ -32,6 +32,12 @@ public:
         UNSUPPORTED_VERSION     = -6,
         CORRUPTED_NODE          = -7,
         NODE_SIZE_EXCEEDED      = -8,
+        FILE_IO_ERROR           = -9,
+        NOT_OPENED              = -10,
+        ALREADY_OPENED          = -11,
+        MARKER_NOT_FOUND        = -12,
+        CORRUPTED_MARKER        = -13,
+        INVALID_SEQNUM          = -14,
 
         ERROR                   = -32768
     };
@@ -59,6 +65,12 @@ public:
         case UNSUPPORTED_VERSION:   return "UNSUPPORTED_VERSION";
         case CORRUPTED_NODE:        return "CORRUPTED_NODE";
         case NODE_SIZE_EXCEEDED:    return "NODE_SIZE_EXCEEDED";
+        case FILE_IO_ERROR:         return "FILE_IO_ERROR";
+        case NOT_OPENED:            return "NOT_OPENED";
+        case ALREADY_OPENED:        return "ALREADY_OPENED";
+        case MARKER_NOT_FOUND:      return "MARKER_NOT_FOUND";
+        case CORRUPTED_MARKER:      return "CORRUPTED_MARKER";
+        case INVALID_SEQNUM:        return "INVALID_SEQNUM";
         case ERROR:                 return "ERROR";
         default:                    return "UNKNOWN";
         }

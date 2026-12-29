@@ -55,16 +55,24 @@ static bool decode_offset(const SizedBuf& value, uint64_t& offset_out) {
 // Find the child of the given non-terminal node where `key` belongs:
 // the one whose separator key is the largest one <= `key`, or the first
 // one if `key` is smaller than all separator keys.
+//
+// If `latest` is true, uncommitted entries are also seen, for the writer.
+// Otherwise, only committed entries are seen, for readers.
 static PackedBtreeStatus find_child(const PackedBtreeNode& node,
                                     const SizedBuf& key,
+                                    bool latest,
                                     std::string& sep_key_out,
                                     uint64_t& offset_out)
 {
     SizedBuf value;
     PackedBtreeStatus s =
-        node.getFloor(key, &sep_key_out, nullptr, nullptr, &value);
+        latest
+        ? node.getFloorLatest(key, &sep_key_out, nullptr, nullptr, &value)
+        : node.getFloor(key, &sep_key_out, nullptr, nullptr, &value);
     if (s == PackedBtreeStatus::KEY_NOT_FOUND) {
-        s = node.getFirst(&sep_key_out, nullptr, nullptr, &value);
+        s = latest
+            ? node.getFirstLatest(&sep_key_out, nullptr, nullptr, &value)
+            : node.getFirst(&sep_key_out, nullptr, nullptr, &value);
     }
     // A non-terminal node cannot be empty.
     if (s == PackedBtreeStatus::KEY_NOT_FOUND) {
@@ -87,10 +95,17 @@ PackedBtree::PackedBtree(const PackedBtreeOptions& options)
 PackedBtree::~PackedBtree() {}
 
 PackedBtreeStatus PackedBtree::open(uint64_t root_offset) {
-    std::unique_ptr<MemNode> new_root(new MemNode());
-    PackedBtreeStatus s = opt.fileOps->read(root_offset, new_root->node);
+    std::unique_ptr<PackedBtreeNode> new_committed_root(new PackedBtreeNode());
+    PackedBtreeStatus s =
+        opt.fileOps->read(root_offset, *new_committed_root);
     if (!s) return s;
 
+    // The writer starts from the same root.
+    std::unique_ptr<MemNode> new_root(new MemNode());
+    s = new_root->node.decode(new_committed_root->getBinary());
+    if (!s) return s;
+
+    committedRoot = std::move(new_committed_root);
     root = std::move(new_root);
     header.rootOffset = root_offset;
     rootDirty = false;
@@ -109,7 +124,7 @@ PackedBtreeStatus PackedBtree::findTerminal(const SizedBuf& key,
         PathStep step;
         uint64_t child_offset = 0;
         PackedBtreeStatus s =
-            find_child(parent->node, key, step.sepKey, child_offset);
+            find_child(parent->node, key, true, step.sepKey, child_offset);
         if (!s) return s;
 
         auto dirty = parent->dirtyChildren.find(step.sepKey);
@@ -191,8 +206,8 @@ PackedBtreeStatus PackedBtree::lowerSepKeys(std::vector<PathStep>& path,
         MemNode& parent = *path[ii - 1].memNode;
         const std::string& old_sep_key = path[ii].sepKey;
         SizedBuf value;
-        PackedBtreeStatus s =
-            parent.node.get(SizedBuf(old_sep_key), nullptr, nullptr, &value);
+        PackedBtreeStatus s = parent.node.getLatest(SizedBuf(old_sep_key),
+                                                    nullptr, nullptr, &value);
         if (!s) return s;
         std::string value_copy = value.toString();
         s = parent.node.remove(SizedBuf(old_sep_key));
@@ -228,7 +243,7 @@ PackedBtreeStatus PackedBtree::growRoot(std::unique_ptr<MemNode> right,
 {
     std::string left_key;
     PackedBtreeStatus s =
-        root->node.getFirst(&left_key, nullptr, nullptr, nullptr);
+        root->node.getFirstLatest(&left_key, nullptr, nullptr, nullptr);
     if (!s) return s;
 
     std::unique_ptr<MemNode> new_root(new MemNode());
@@ -282,6 +297,33 @@ PackedBtreeStatus PackedBtree::update(const SizedBuf& key,
     return splitIfNeeded(path);
 }
 
+PackedBtreeStatus PackedBtree::upsert(const SizedBuf& key,
+                                      uint64_t seq_num,
+                                      const SizedBuf& meta,
+                                      const SizedBuf& value)
+{
+    std::vector<PathStep> path;
+    PackedBtreeStatus s = findTerminal(key, path);
+    if (!s) return s;
+
+    PackedBtreeNode& node = path.back().memNode->node;
+    s = node.getLatest(key, nullptr, nullptr, nullptr);
+    bool exists = s.ok();
+    if (exists) {
+        s = node.update(key, seq_num, &meta, &value);
+    } else if (s == PackedBtreeStatus::KEY_NOT_FOUND) {
+        s = node.insert(key, seq_num, meta, value);
+    }
+    if (!s) return s;
+
+    markDirty(path);
+    if (!exists) {
+        s = lowerSepKeys(path, key);
+        if (!s) return s;
+    }
+    return splitIfNeeded(path);
+}
+
 PackedBtreeStatus PackedBtree::remove(const SizedBuf& key) {
     std::vector<PathStep> path;
     PackedBtreeStatus s = findTerminal(key, path);
@@ -299,12 +341,33 @@ PackedBtreeStatus PackedBtree::get(const SizedBuf& key,
                                    SizedBuf* meta_out,
                                    SizedBuf* value_out)
 {
-    std::vector<PathStep> path;
-    PackedBtreeStatus s = findTerminal(key, path);
-    if (!s) return s;
+    // Never committed.
+    if (!committedRoot) return PackedBtreeStatus::KEY_NOT_FOUND;
+
+    // Start from the committed root, and read the committed children from
+    // the file. Nodes of the writer in memory are not used, since they may
+    // have uncommitted changes.
+    const PackedBtreeNode* node = committedRoot.get();
+    std::unique_ptr<PackedBtreeNode> loaded;
+    while (node->getHeight() > 1) {
+        std::string sep_key;
+        uint64_t child_offset = 0;
+        PackedBtreeStatus s =
+            find_child(*node, key, false, sep_key, child_offset);
+        if (!s) return s;
+
+        std::unique_ptr<PackedBtreeNode> child(new PackedBtreeNode());
+        s = opt.fileOps->read(child_offset, *child);
+        if (!s) return s;
+        if (child->getHeight() != node->getHeight() - 1) {
+            return PackedBtreeStatus::CORRUPTED_NODE;
+        }
+        loaded = std::move(child);
+        node = loaded.get();
+    }
 
     SizedBuf meta, value;
-    s = path.back().memNode->node.get(key, seq_num_out, &meta, &value);
+    PackedBtreeStatus s = node->get(key, seq_num_out, &meta, &value);
     if (!s) return s;
 
     // The node may be freed on return, so copy them.
@@ -343,6 +406,12 @@ PackedBtreeStatus PackedBtree::commit() {
     uint64_t root_offset = INVALID_OFFSET;
     PackedBtreeStatus s = commitNode(*root, root_offset);
     if (!s) return s;
+
+    // Make the new root visible to readers.
+    std::unique_ptr<PackedBtreeNode> new_committed_root(new PackedBtreeNode());
+    s = new_committed_root->decode(root->node.getBinary());
+    if (!s) return s;
+    committedRoot = std::move(new_committed_root);
 
     // Free all nodes except for the root.
     root->dirtyChildren.clear();

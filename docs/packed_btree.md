@@ -24,6 +24,14 @@ Packed B+tree is Jungle's own append-only B+tree. It is being developed as an al
   * [Tree APIs](#tree-apis)
   * [Split](#split)
   * [Commit](#commit)
+* [Store](#store)
+  * [File layout](#file-layout)
+  * [Marker](#marker)
+  * [Store options](#store-options)
+  * [Store APIs](#store-apis)
+  * [Sequence numbers](#sequence-numbers)
+  * [Store commit](#store-commit)
+  * [Open](#open)
 * [Serialization helpers](#serialization-helpers)
 * [Source files](#source-files)
 
@@ -48,7 +56,8 @@ The work is being done in steps.
 | Node (`PackedBtreeNode`): encoded format, encode/decode, point operations | Done |
 | Tree (`PackedBtree`): traversal, point operations, dirty nodes, and commit | Done |
 | Node split | Done |
-| File layout and integration with table files | Not started |
+| Store (`PackedBtreeStore`): file layout, commit marker, and open | Done |
+| Integration with table files | Not started |
 
 
 -----
@@ -158,9 +167,12 @@ How full a node should be before it is split is a decision for the tree layer, n
 * **Height**: set by `setHeight()` or `decode()`, and written by `encode()`.
 * **Dirty map**: keys modified after the last encode or decode, in a `std::map` sorted by key. Each entry holds its sequence number, meta, and value, or is a tombstone. Keys in the dirty map are full keys, since the common prefix of the next binary is not known until `encode()`.
 
-Modifications (insert, update, remove) only touch the dirty map. A lookup checks the dirty map first, and then binary-searches the binary through its key offset array. For the binary, a key not starting with its common prefix is not found without a search; otherwise the rest of the key is compared with the keys in tuples. `encode()` merges both into a new binary, which replaces the current binary, and clears the dirty map.
+Modifications (insert, update, remove) only touch the dirty map. A lookup for the writer checks the dirty map first, and then binary-searches the binary through its key offset array. For the binary, a key not starting with its common prefix is not found without a search; otherwise the rest of the key is compared with the keys in tuples. `encode()` merges both into a new binary, which replaces the current binary, and clears the dirty map.
 
-`getFloor()` and `getFirst()` find a candidate from each of the binary and the dirty map, skipping tombstones, and take the bigger (or smaller) one. If both have the same key, the one in the dirty map wins.
+Since the tree is append-only, the binary is the last committed version of the node, and the dirty map has uncommitted modifications that only the writer should see (MVCC). Hence lookups are separated into two kinds:
+
+* **For readers** (`get()`, `getFloor()`, `getFirst()`): the binary only. The dirty map, including tombstones, is ignored.
+* **For the writer** (`getLatest()`, `getFloorLatest()`, `getFirstLatest()`): the dirty map on top of the binary. `getFloorLatest()` and `getFirstLatest()` find a candidate from each of the binary and the dirty map, skipping tombstones, and take the bigger (or smaller) one. If both have the same key, the one in the dirty map wins.
 
 Tombstones are needed only for keys that exist in the binary. Removing a key that exists only in the dirty map simply erases it from the dirty map.
 
@@ -191,9 +203,12 @@ All APIs return `PackedBtreeStatus` ([packed_btree_status.h](../src/packed_btree
 | `insert(key, seq_num, meta, value)` | Insert a new key. Returns `KEY_ALREADY_EXISTS` if the key exists. |
 | `update(key, seq_num, meta*, value*)` | Update an existing key. The sequence number is always replaced. For meta and value, `nullptr` keeps the current one; both being `nullptr` updates the sequence number only. Returns `KEY_NOT_FOUND` if the key does not exist. |
 | `remove(key)` | Remove an existing key. Returns `KEY_NOT_FOUND` if the key does not exist. |
-| `get(key, seq_num_out*, meta_out*, value_out*)` | Find a key. Returned meta and value refer to the memory owned by the node (zero-copy), valid until the next non-const call. Any output can be `nullptr`. |
-| `getFloor(key, key_out*, seq_num_out*, meta_out*, value_out*)` | Find the largest key equal to or smaller than the given key. `key_out` is a copy, since a key in the binary is split into the common prefix and the rest. Other outputs are the same as `get()`. Returns `KEY_NOT_FOUND` if there is no such key. |
-| `getFirst(key_out*, seq_num_out*, meta_out*, value_out*)` | Find the smallest key. Outputs are the same as `getFloor()`. Returns `KEY_NOT_FOUND` if the node is empty. |
+| `get(key, seq_num_out*, meta_out*, value_out*)` | Find a key in the binary only, for readers. Returned meta and value refer to the memory owned by the node (zero-copy), valid until the next non-const call. Any output can be `nullptr`. |
+| `getFloor(key, key_out*, seq_num_out*, meta_out*, value_out*)` | Find the largest key equal to or smaller than the given key, in the binary only, for readers. `key_out` is a copy, since a key in the binary is split into the common prefix and the rest. Other outputs are the same as `get()`. Returns `KEY_NOT_FOUND` if there is no such key. |
+| `getFirst(key_out*, seq_num_out*, meta_out*, value_out*)` | Find the smallest key in the binary only, for readers. Outputs are the same as `getFloor()`. Returns `KEY_NOT_FOUND` if there is no key. |
+| `getLatest()`, `getFloorLatest()`, `getFirstLatest()` | Same as above, but including the dirty map, for the writer. |
+| `getBinary()` | The last encoded or decoded binary, owned by the node. Empty if never encoded or decoded. |
+| `getNodeLength(encoded, length_out)` | Static. Read the node length from the header of the given binary, without verifying the rest. The binary needs only `HEADER_SIZE` bytes, so that the caller can know how much to read for the entire node. Returns `INVALID_MAGIC`, or `CORRUPTED_NODE` if the binary or node length is smaller than `HEADER_SIZE`. |
 | `getNumKeys()` | Number of keys, including the dirty map. Exact. |
 | `getEstimatedSize()` | Estimated size of the node when it is encoded, without encoding it. See [Size estimation](#size-estimation). |
 | `split(right_out, middle_key_out)` | Move the key at index `getNumKeys() / 2` (the middle key) and all keys bigger than that to `right_out`, which gets the same height. Returns `INVALID_PARAMETERS` if the node has less than 2 keys, or `right_out` is not empty. |
@@ -213,6 +228,12 @@ Status codes:
 | `UNSUPPORTED_VERSION` | Unknown format version. |
 | `CORRUPTED_NODE` | Too small for the header, invalid node length, height is 0, or the common prefix or key offset array does not fit in the node. |
 | `NODE_SIZE_EXCEEDED` | The encoded node would exceed `MAX_NODE_SIZE` or `MAX_NUM_KEYS`. |
+| `FILE_IO_ERROR` | (Store) A Jungle `FileOps` call failed. |
+| `NOT_OPENED` | (Store) The store is not opened. |
+| `ALREADY_OPENED` | (Store) `open()` on an opened store. |
+| `MARKER_NOT_FOUND` | (Store) The file is not empty, but has no marker. |
+| `CORRUPTED_MARKER` | (Store) The marker has a valid CRC, but a different number of trees. |
+| `INVALID_SEQNUM` | (Store) The given sequence number is not bigger than the last one, or no more sequence numbers can be assigned. |
 
 #### [Encode](#contents)
 
@@ -266,7 +287,7 @@ Empty key is a valid key, and is the smallest key.
 
   The value length of the tuple already tells the length, so the offset does not need its own length byte.
 
-A key goes to the child whose separator key is the largest one equal to or smaller than the key (`getFloor()`). If the key is smaller than all separator keys, it goes to the first child (`getFirst()`). The latter happens only for a key smaller than all keys in the tree, since every separator key is equal to or smaller than all keys of its child.
+A key goes to the child whose separator key is the largest one equal to or smaller than the key (`getFloor()`, or `getFloorLatest()` for the writer). If the key is smaller than all separator keys, it goes to the first child (`getFirst()`, or `getFirstLatest()` for the writer). The latter happens only for a key smaller than all keys in the tree, since every separator key is equal to or smaller than all keys of its child.
 
 When `insert()` puts such a key into the first child, it replaces the separator key of the first child with the new key, at every level of the path where the key is smaller than the separator key. The entry is removed and re-inserted with the new key and the same offset, and the dirty child is re-keyed accordingly.
 
@@ -298,8 +319,15 @@ The tree reads and appends nodes through an abstract class, `PackedBtreeFileOps`
 
 #### [In-memory nodes](#contents)
 
-* The root node is always in memory.
-* A node read from the file for a lookup is freed when the lookup returns.
+The tree keeps two roots in memory:
+
+* **Root of the writer**: modified by insert, update, and remove, and may have uncommitted changes. It is replaced when the root is split.
+* **Committed root**: the root of the last commit, for readers. It is never modified, but replaced at each commit (decoded from the binary of the new root) and at `open()`. It does not exist if never committed.
+
+Readers (`get()`) start from the committed root, and read its children from the file by the offsets in the committed nodes, with the lookups for readers. They never use the nodes of the writer in memory, whose binaries may not be the committed ones: e.g., after a failed commit, some of them may have been encoded and appended, but not committed yet. Hence readers always see the last commit only. A node read for a reader is freed when the lookup returns.
+
+For the writer:
+
 * When an insert, update, or remove succeeds, the terminal node and all nodes on the path from the root are kept in memory as *dirty* nodes. Each in-memory node has a map of its dirty children, keyed by their separator keys. A traversal checks this map first, so a dirty node is never read from the file again until the next commit.
 * If the operation fails (e.g., `KEY_NOT_FOUND`), the nodes read for it are not kept.
 
@@ -312,14 +340,15 @@ The tree reads and appends nodes through an abstract class, `PackedBtreeFileOps`
 | `getHeader()` | The header, which has the root offset of the last commit. |
 | `getHeight()` | The height of the root node. |
 | `insert()`, `update()`, `remove()` | Same as the node APIs, on the terminal node of the key. `insert()` and `update()` then split nodes if needed (see [Split](#split)). |
-| `get(key, seq_num_out*, meta_out*, value_out*)` | Same as the node API, but meta and value are copied into newly allocated `SizedBuf`s, since the node may be freed on return. The caller should free them (`SizedBuf::free()` or `SizedBuf::Holder`). |
+| `upsert(key, seq_num, meta, value)` | Insert the key if it does not exist, or update it (both meta and value) otherwise, with a single traversal. Then split nodes if needed. Same as `insert()` or `update()` otherwise, including lowering separator keys for a new key. |
+| `get(key, seq_num_out*, meta_out*, value_out*)` | For readers. Find the key in the last commit, without uncommitted changes. Returns `KEY_NOT_FOUND` if never committed. Meta and value are copied into newly allocated `SizedBuf`s, since the node is freed on return. The caller should free them (`SizedBuf::free()` or `SizedBuf::Holder`). |
 | `commit()` | See [Commit](#commit). |
 
 Errors from `PackedBtreeFileOps` are returned as they are. `PackedBtree` is not thread-safe.
 
 #### [Split](#contents)
 
-After a successful insert or update, starting from the terminal node and going up to the root, each node on the path is split if:
+After a successful insert, update, or upsert, starting from the terminal node and going up to the root, each node on the path is split if:
 
 * its estimated size (`getEstimatedSize()`) exceeds the max node size of its kind, and
 * it has at least 2 keys.
@@ -347,11 +376,124 @@ Nodes are never merged or rebalanced. Since the tree is append-only, compaction,
 
 1. Commit each dirty child recursively, and update the child's entry in this node with the new offset (sequence number `0`, meta kept).
 2. Encode this node and append it.
-3. After the root is appended, set its offset in the header, and free all in-memory nodes except for the root.
+3. After the root is appended, set its offset in the header, replace the committed root with the new root so that readers see it, and free all in-memory nodes except for the root of the writer.
 
 Since it is copy-on-write, unmodified subtrees are shared with the previous root, and the previous root still sees the old data.
 
 If any step fails, the header is not changed and all in-memory nodes are kept, so that no change is lost and `commit()` can be retried. Nodes appended before the failure are left unreferenced, and children already appended are appended again at the retry.
+
+
+-----
+### [Store](#contents)
+
+`PackedBtreeStore` is a file of Packed B+trees.
+
+* A store can have multiple trees in a single file, e.g., a key tree and a sequence number tree. Currently it has only one, the key tree (`KEY_TREE`), but the file format already has room for more (`NUM_TREES`).
+* It assigns sequence numbers. See [Sequence numbers](#sequence-numbers).
+* It accesses the file through Jungle's `FileOps` ([fileops_base.h](../src/fileops_base.h)), and gives the trees its own `PackedBtreeFileOps` that wraps it.
+* At each commit, after all dirty nodes are appended, it appends a *marker* that has the last sequence number and the root offsets of all trees. When the file is opened, the trees are opened from the last marker.
+
+`PackedBtreeStore` is not thread-safe.
+
+#### [File layout](#contents)
+
+```
+| nodes ... | pad | marker | nodes ... | pad | marker | ... | (incomplete commit) |
+                  ^ aligned to 512             ^ aligned to 512
+```
+
+* Nodes of all trees are appended back-to-back, without alignment.
+* At commit, the marker (`MARKER_SIZE`, 512 bytes) is appended at the next offset aligned to 512 bytes. The gap between the last node and the marker is filled with zero.
+* Since the tree is append-only, older nodes and markers are never overwritten, and each marker is a consistent version of all trees.
+
+The store does not use `FileOps::append()`. Instead, it keeps the offset where the next write goes (`endOffset`, the file size at open), and writes there by `pwrite()`. If a write fails after writing a part of the data, the next write (e.g., the retry of the commit) overwrites it, so that the offsets given to the trees are always where the data is.
+
+Nodes are read by `pread()`. Since the node length is not known until the header is read, the store first reads the bigger one of `maxTerminalNodeSize` and `maxNonTerminalNodeSize`, which has the entire node in most cases, and then reads the rest only if the node is bigger than that (`PackedBtreeNode::getNodeLength()`). A node is never read beyond `endOffset`.
+
+#### [Marker](#contents)
+
+All integers are encoded in big endian.
+
+| Field | Size | Description |
+|---|---|---|
+| Magic number | 4 bytes | ASCII `MARK` (`0x4d 0x41 0x52 0x4b`). |
+| CRC32 | 4 bytes | `crc32_8()` of the rest of the marker (from offset 8 to 511), including the reserved bytes. |
+| Format version | 1 byte | Currently `0` (`MARKER_FORMAT_VERSION`). |
+| Last sequence number | 8 bytes | The last sequence number assigned by `set()`. `0` if never assigned. |
+| Number of trees (`T`) | 1 byte | Currently `1` (`NUM_TREES`). |
+| Root offsets | 8 bytes × `T` | Offset of the root node of each tree, in the order of `TreeId` (`KEY_TREE` first). |
+| Reserved | The rest | Written as zero, and ignored by the decoder. |
+
+Fixed-size fields come before the root offsets, so that their positions do not depend on the number of trees. The reserved bytes (up to 486 bytes with a single tree) are for attributes to be added later. A new attribute that older versions can ignore goes there without changing the format version; otherwise, the format version is increased.
+
+A marker is verified as follows:
+
+* Magic number and CRC32. If either does not match, it is not a marker.
+* Format version. An unknown version is `UNSUPPORTED_VERSION`.
+* Number of trees. It should be `NUM_TREES`; otherwise `CORRUPTED_MARKER`.
+
+#### [Store options](#contents)
+
+`PackedBtreeStore` takes `PackedBtreeStoreOptions`:
+
+| Option | Default | Description |
+|---|---|---|
+| `fileOps` | `nullptr` | Jungle `FileOps` to access the file. Not owned, should outlive the store. |
+| `treeOptions` | `PackedBtreeOptions()` | Options of each tree. Its `fileOps` is ignored, as the store gives its own. |
+
+#### [Store APIs](#contents)
+
+| API | Description |
+|---|---|
+| `PackedBtreeStore(options)` | Create a store, not opened yet. |
+| `open(path)` | Open the file, creating it if it does not exist. See [Open](#open). Returns `ALREADY_OPENED` if already opened. If it fails, the store is not opened. |
+| `close()` | Close the file. Uncommitted changes are discarded. Also called by the destructor. |
+| `set(key, meta, value, seq_num_out*)` | `PackedBtree::upsert()` on the key tree, with the next sequence number (the last one + 1), returned through `seq_num_out` if given. Returns `INVALID_SEQNUM` if the last one is `UINT64_MAX`. |
+| `set(key, seq_num, meta, value)` | Same, but with the given sequence number. Returns `INVALID_SEQNUM` if it is equal to or smaller than the last one. |
+| `del(key)` | `PackedBtree::remove()` on the key tree. Returns `KEY_NOT_FOUND` if the key does not exist. |
+| `get(key, seq_num_out*, meta_out*, value_out*)` | `PackedBtree::get()` on the key tree: finds the key in the last commit, and meta and value are newly allocated. |
+| `commit()` | See [Store commit](#store-commit). |
+| `getLastMarkerOffset()` | Offset of the last marker, written by `commit()` or found by `open()`. `INVALID_OFFSET` if there is no marker yet. |
+| `getLastSeqNum()` | The last sequence number assigned by `set()`, including uncommitted ones. `0` if never assigned. |
+
+All APIs except `open()` return `NOT_OPENED` if the store is not opened. Errors from `FileOps` are returned as `FILE_IO_ERROR`.
+
+#### [Sequence numbers](#contents)
+
+The store keeps a counter, the last sequence number assigned by `set()`:
+
+* Without a sequence number, `set()` assigns the last one + 1. The first one is `1`.
+* With a sequence number, it should be bigger than the last one, and then it becomes the last one. Gaps are allowed. Otherwise, `INVALID_SEQNUM` is returned. Hence `0` is never valid.
+* The counter is updated only if `set()` succeeds.
+* `del()` does not take a sequence number.
+
+The counter is saved in the marker at each commit, and restored from the last marker at `open()` (`0` for a new file). Hence sequence numbers assigned after the last commit are lost along with the uncommitted changes, and are assigned again.
+
+#### [Store commit](#contents)
+
+1. Commit all trees (see [Commit](#commit)), which appends their dirty nodes.
+2. If the last sequence number and the root offsets of all trees are the same as the last marker, stop here: nothing has been modified.
+3. `fsync()`, so that the nodes are durable before the marker pointing to them.
+4. Write the zero padding and the marker at once.
+5. `fsync()`, so that the commit is durable.
+
+If any step fails, the commit can be retried:
+
+* The trees keep their uncommitted changes if their commits fail. Otherwise, they have already been committed, and the retry writes only the marker, since it is different from the last marker.
+* If writing the marker fails, nothing after the last marker is used by `open()` (unless the marker itself has been written entirely, and only the `fsync()` after it failed).
+
+Note that `get()` sees a tree as soon as the tree is committed in step 1, even if a later step fails.
+
+#### [Open](#contents)
+
+1. Open the file. If it is empty, start with empty trees; each tree has an empty root node, appended at the first commit.
+2. Otherwise, find the last marker: from the last offset aligned to 512 bytes where an entire marker fits, check each aligned offset backward, until a marker is found. The file is read in chunks of 64 KB for the scan.
+3. Open each tree from its root offset in the marker, and restore the last sequence number.
+
+Anything after the last marker, e.g., an incomplete commit, is ignored and left as it is. New data is appended after it, so that the last marker stays as it is until the next commit.
+
+* If no marker is found in a non-empty file, `MARKER_NOT_FOUND` is returned. E.g., a crash before the first commit completes.
+* If the last marker is a marker with an unknown format version or a different number of trees, an error is returned, rather than falling back to an older marker, which would silently roll back the data.
 
 
 -----
@@ -377,6 +519,8 @@ Keys, metas, and values are not copied out by `RwSerializer::get()`. Instead, th
 |---|---|
 | [src/packed_btree_node.h](../src/packed_btree_node.h), [src/packed_btree_node.cc](../src/packed_btree_node.cc) | `PackedBtreeNode`. |
 | [src/packed_btree.h](../src/packed_btree.h), [src/packed_btree.cc](../src/packed_btree.cc) | `PackedBtree` and `PackedBtreeFileOps`. |
+| [src/packed_btree_store.h](../src/packed_btree_store.h), [src/packed_btree_store.cc](../src/packed_btree_store.cc) | `PackedBtreeStore`. |
 | [src/packed_btree_status.h](../src/packed_btree_status.h) | `PackedBtreeStatus`. |
-| [tests/unit/packed_btree_node_test.cc](../tests/unit/packed_btree_node_test.cc) | Unit tests: byte-level format, basic and random operations against a model, floor and first lookups, size estimation (exact without common prefix, and never underestimated), split, common prefix changes, corruption detection, decoding from a bigger buffer, height, small/large node transition, and limits. |
-| [tests/unit/packed_btree_test.cc](../tests/unit/packed_btree_test.cc) | Unit tests with an in-memory `PackedBtreeFileOps`: empty tree, single node, a hand-built tree of height 3 (routing, dirty nodes kept in memory, commit cascade, old root snapshot), random operations against a model, read and append failures at each step, corrupted non-terminal nodes, and split: ascending/descending/random inserts, cascading splits up to the root, split by update, records bigger than the max size, and random operations with commit failures. After each commit, the tree is walked through the file to verify heights, that all keys of each child are within its separator key and the next one, node sizes, and all records. |
+| [tests/unit/packed_btree_node_test.cc](../tests/unit/packed_btree_node_test.cc) | Unit tests: byte-level format, basic and random operations against a model, lookups for readers and the writer, floor and first lookups, size estimation (exact without common prefix, and never underestimated), split, common prefix changes, corruption detection, decoding from a bigger buffer, height, node length, small/large node transition, and limits. |
+| [tests/unit/packed_btree_test.cc](../tests/unit/packed_btree_test.cc) | Unit tests with an in-memory `PackedBtreeFileOps`: empty tree, single node, a hand-built tree of height 3 (routing, dirty nodes kept in memory, commit cascade, old root snapshot), random operations against a model, readers seeing the last commit only (including after a failed commit), read and append failures at each step, corrupted non-terminal nodes, and split: ascending/descending/random inserts, cascading splits up to the root, split by update, records bigger than the max size, random operations with commit failures, and upsert (insert or update, lowering separator keys). After each commit, the tree is walked through the file to verify heights, that all keys of each child are within its separator key and the next one, node sizes, and all records. |
+| [tests/unit/packed_btree_store_test.cc](../tests/unit/packed_btree_store_test.cc) | Unit tests with an in-memory Jungle `FileOps` with fault injection (failed reads, partial writes, and failed `fsync()`): empty store, byte-level marker format, set/del/get, sequence number assignment (automatic and explicit, saved in the marker, lost if uncommitted), a multi-level tree across reopens, nodes bigger than the first read, backward scan over incomplete commits and corrupted markers, markers with an unknown version or a different number of trees, read failures at open and get, write and `fsync()` failures at each step of commit followed by a retry or a crash, random operations with commit failures and crashes, and a real file with `FileOpsPosix`. |

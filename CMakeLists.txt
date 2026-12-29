@@ -203,6 +203,7 @@ set(JUNGLE_CORE
     ${ROOT_SRC}/murmurhash3.cc
     ${ROOT_SRC}/packed_btree.cc
     ${ROOT_SRC}/packed_btree_node.cc
+    ${ROOT_SRC}/packed_btree_store.cc
     ${ROOT_SRC}/sampler.cc
     ${ROOT_SRC}/skiplist.cc
     ${ROOT_SRC}/table_append.cc
@@ -277,6 +278,7 @@ if(CODE_COVERAGE GREATER 0)
         table_lookup_booster_test
         packed_btree_node_test
         packed_btree_test
+        packed_btree_store_test
         compression_test
         atomic_batch_test
         builder_test

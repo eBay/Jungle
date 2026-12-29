@@ -93,6 +93,10 @@ struct PackedBtreeOptions {
  * Modified nodes are kept in memory until `commit()`, which appends them
  * and their ancestors up to the root. The root node is always in memory.
  *
+ * Since the tree is append-only, each commit is a version of the tree
+ * (MVCC). Uncommitted changes are seen only by the writer (insert, update,
+ * and remove), and readers (`get()`) see the last commit only.
+ *
  * If a node gets bigger than the max node size by insert or update, it is
  * split into two, and the new node is added to its parent, which may also
  * be split. If the root is split, a new root is added on top of them.
@@ -154,15 +158,30 @@ public:
                              const SizedBuf* value);
 
     /**
+     * Insert the key if it does not exist, or update it otherwise
+     * (replacing both meta and value), with a single traversal.
+     * Then split nodes if needed.
+     */
+    PackedBtreeStatus upsert(const SizedBuf& key,
+                             uint64_t seq_num,
+                             const SizedBuf& meta,
+                             const SizedBuf& value);
+
+    /**
      * Same as `PackedBtreeNode::remove()`, on the terminal node of the key.
      */
     PackedBtreeStatus remove(const SizedBuf& key);
 
     /**
-     * Find the given key, including uncommitted changes.
+     * Find the given key in the last commit, for readers.
+     * Uncommitted changes are not seen. Returns `KEY_NOT_FOUND` if never
+     * committed.
+     *
+     * It starts from the root of the last commit, and reads its children
+     * from the file, without using the nodes of the writer in memory.
      *
      * Unlike `PackedBtreeNode::get()`, meta and value are copied into
-     * newly allocated memory, since the node may not be kept in memory.
+     * newly allocated memory, since the node is freed on return.
      * The caller is responsible for freeing them, by using
      * `SizedBuf::free()` or `SizedBuf::Holder`.
      *
@@ -178,8 +197,9 @@ public:
     /**
      * Encode and append all nodes modified after the last commit,
      * children first, and reflect their new offsets in their parents,
-     * up to the root. Then update the root offset in the header,
-     * and free all nodes in memory except for the root.
+     * up to the root. Then update the root offset in the header, make the
+     * new root visible to readers, and free all nodes in memory except for
+     * the root.
      *
      * Does nothing if nothing has been modified.
      *
@@ -237,7 +257,12 @@ private:
 
     Header header;
 
+    // Root of the writer, which may have uncommitted changes.
     std::unique_ptr<MemNode> root;
+
+    // Root of the last commit, for readers. Never modified, but replaced
+    // at commit. `nullptr` if never committed.
+    std::unique_ptr<PackedBtreeNode> committedRoot;
 
     // True if the root has been modified after the last commit,
     // which means there is something to commit.

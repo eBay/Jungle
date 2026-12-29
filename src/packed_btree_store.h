@@ -1,0 +1,242 @@
+/************************************************************************
+Copyright 2017-present eBay Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+**************************************************************************/
+
+#pragma once
+
+#include "packed_btree.h"
+#include "packed_btree_status.h"
+
+#include <libjungle/sized_buf.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <stdint.h>
+
+namespace jungle {
+
+class FileOps;
+class FileHandle;
+
+struct PackedBtreeStoreOptions {
+    PackedBtreeStoreOptions()
+        : fileOps(nullptr)
+        {}
+
+    // Jungle file operations to access the file.
+    // Not owned, should outlive the store.
+    FileOps* fileOps;
+
+    // Options of each tree. `fileOps` in it is ignored, as the store
+    // gives its own file operations to the trees.
+    PackedBtreeOptions treeOptions;
+};
+
+/**
+ * A file of Packed B+trees.
+ *
+ * The store has one or more trees in a single file. Currently there is
+ * only one tree, the key tree (`KEY_TREE`), but the file format allows
+ * more trees (e.g., a sequence number tree) to be added.
+ *
+ * The store assigns sequence numbers: each `set()` takes the last
+ * sequence number + 1, or the given one which should be bigger than the
+ * last one.
+ *
+ * Nodes of all trees are appended to the file. At each commit, after all
+ * dirty nodes are appended, a marker of `MARKER_SIZE` bytes is appended at
+ * the next offset aligned to `MARKER_SIZE`, which has the last sequence
+ * number and the root offsets of all trees:
+ *   magic number "MARK"                4 bytes
+ *   CRC32 (excluding magic and CRC)    4 bytes
+ *   format version                     1 byte
+ *   last sequence number               8 bytes
+ *   number of trees (T)                1 byte
+ *   root offsets                       8 bytes * T
+ *   reserved (zero)                    the rest
+ *
+ * All integers are encoded in big endian.
+ *
+ * When the file is opened, the last marker is found by scanning the file
+ * backward from its end by `MARKER_SIZE`, and the trees are opened from
+ * the root offsets in it.
+ *
+ * Not thread-safe.
+ */
+class PackedBtreeStore {
+public:
+    static const size_t MARKER_SIZE = 512;
+    static const uint8_t MARKER_FORMAT_VERSION = 0;
+
+    enum TreeId : size_t {
+        KEY_TREE = 0,
+    };
+    static const size_t NUM_TREES = 1;
+
+    PackedBtreeStore(const PackedBtreeStoreOptions& options);
+
+    ~PackedBtreeStore();
+
+    /**
+     * Open the file at the given path, creating it if it does not exist.
+     *
+     * If the file is empty, the store starts with empty trees. Otherwise,
+     * the trees are opened from the last marker in the file. Anything after
+     * the last marker (e.g., an incomplete commit) is ignored, and left as
+     * it is.
+     *
+     * Returns `MARKER_NOT_FOUND` if the file is not empty but has no marker,
+     * `UNSUPPORTED_VERSION` if the last marker has an unknown format version,
+     * or `CORRUPTED_MARKER` if it has a different number of trees.
+     * If it fails, the store is not opened.
+     */
+    PackedBtreeStatus open(const std::string& path);
+
+    /**
+     * Close the file. All uncommitted changes are discarded.
+     */
+    PackedBtreeStatus close();
+
+    bool isOpened() const { return fHandle != nullptr; }
+
+    /**
+     * Insert or update the given key with the next sequence number, which
+     * is the last sequence number + 1. It is visible to `get()` after the
+     * next `commit()`.
+     *
+     * Returns `INVALID_SEQNUM` if the last sequence number is `UINT64_MAX`.
+     *
+     * @param[out] seq_num_out Assigned sequence number. Can be `nullptr`.
+     */
+    PackedBtreeStatus set(const SizedBuf& key,
+                          const SizedBuf& meta,
+                          const SizedBuf& value,
+                          uint64_t* seq_num_out = nullptr);
+
+    /**
+     * Same as above, but with the given sequence number, which then
+     * becomes the last sequence number.
+     *
+     * Returns `INVALID_SEQNUM` if it is equal to or smaller than the last
+     * sequence number.
+     */
+    PackedBtreeStatus set(const SizedBuf& key,
+                          uint64_t seq_num,
+                          const SizedBuf& meta,
+                          const SizedBuf& value);
+
+    /**
+     * Remove the given key, which is applied to `get()` after the next
+     * `commit()`. Returns `KEY_NOT_FOUND` if the key does not exist.
+     */
+    PackedBtreeStatus del(const SizedBuf& key);
+
+    /**
+     * Find the given key in the last commit. Same as `PackedBtree::get()`:
+     * meta and value are newly allocated, and the caller is responsible
+     * for freeing them.
+     *
+     * @param[out] seq_num_out Can be `nullptr`.
+     * @param[out] meta_out Can be `nullptr`.
+     * @param[out] value_out Can be `nullptr`.
+     */
+    PackedBtreeStatus get(const SizedBuf& key,
+                          uint64_t* seq_num_out,
+                          SizedBuf* meta_out,
+                          SizedBuf* value_out);
+
+    /**
+     * Commit all trees, sync the file, and append a marker that has the
+     * last sequence number and their root offsets. Then sync the file again.
+     *
+     * Does nothing if nothing has been modified after the last marker.
+     *
+     * If it fails, it can be retried. Data appended so far by the failed
+     * attempt is overwritten by the retry.
+     */
+    PackedBtreeStatus commit();
+
+    /**
+     * Offset of the last marker, written by `commit()` or found by
+     * `open()`. `PackedBtree::INVALID_OFFSET` if there is no marker yet.
+     */
+    uint64_t getLastMarkerOffset() const { return lastMarkerOffset; }
+
+    /**
+     * The last sequence number assigned by `set()`, including uncommitted
+     * ones. 0 if never assigned. After `open()`, it is the one in the last
+     * marker.
+     */
+    uint64_t getLastSeqNum() const { return lastSeqNum; }
+
+private:
+    class TreeFileOps;
+
+    // Contents of a marker.
+    struct Marker {
+        Marker() : lastSeqNum(0) {}
+
+        bool operator==(const Marker& other) const {
+            return lastSeqNum == other.lastSeqNum && roots == other.roots;
+        }
+
+        uint64_t lastSeqNum;
+
+        // Root offsets of all trees, in the order of `TreeId`.
+        std::vector<uint64_t> roots;
+    };
+
+    static void encodeMarker(const Marker& marker, uint8_t* buf);
+
+    static PackedBtreeStatus decodeMarker(const uint8_t* buf,
+                                          Marker& marker_out);
+
+    PackedBtreeStatus readFile(uint64_t offset, size_t size, void* buf);
+
+    PackedBtreeStatus writeFile(const void* buf, size_t size,
+                                uint64_t& offset_out);
+
+    PackedBtreeStatus syncFile();
+
+    PackedBtreeStatus findLastMarker(uint64_t& marker_offset_out,
+                                     Marker& marker_out);
+
+    void createTrees();
+
+    PackedBtreeStoreOptions opt;
+
+    FileHandle* fHandle;
+
+    // File operations given to the trees, to read and append nodes.
+    std::unique_ptr<TreeFileOps> treeFileOps;
+
+    std::vector<std::unique_ptr<PackedBtree>> trees;
+
+    // Offset where the next write goes. Data after this, written by a
+    // failed write, is overwritten by the next write.
+    uint64_t endOffset;
+
+    uint64_t lastMarkerOffset;
+
+    // Contents of the last marker.
+    Marker lastMarker;
+
+    // The last sequence number assigned, including uncommitted ones.
+    uint64_t lastSeqNum;
+};
+
+} // namespace jungle

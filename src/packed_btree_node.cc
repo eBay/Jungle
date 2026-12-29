@@ -244,11 +244,12 @@ bool PackedBtreeNode::findLive(const SizedBuf& key, EntryView& out) const {
     return findInBinary(key, out);
 }
 
-bool PackedBtreeNode::findLiveFloor(const SizedBuf& key,
-                                    std::string& key_out,
-                                    EntryView& out) const
+bool PackedBtreeNode::findFloorInBinary(const SizedBuf& key,
+                                        bool skip_tombstones,
+                                        std::string& key_out,
+                                        EntryView& out) const
 {
-    // From `binary`: the last key <= `key`, skipping tombstones.
+    // The last key <= `key`.
     size_t lo = 0, hi = numBinaryKeys;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
@@ -260,15 +261,31 @@ bool PackedBtreeNode::findLiveFloor(const SizedBuf& key,
             hi = mid;
         }
     }
-    bool found = false;
     for (size_t idx = lo; idx > 0; --idx) {
         readBinaryEntry(idx - 1, out);
         key_out = join_split_key(out.keyPrefix, out.keySuffix);
-        if (!isTombstone(key_out)) {
-            found = true;
-            break;
-        }
+        if (!skip_tombstones || !isTombstone(key_out)) return true;
     }
+    return false;
+}
+
+bool PackedBtreeNode::findFirstInBinary(bool skip_tombstones,
+                                        std::string& key_out,
+                                        EntryView& out) const
+{
+    for (size_t idx = 0; idx < numBinaryKeys; ++idx) {
+        readBinaryEntry(idx, out);
+        key_out = join_split_key(out.keyPrefix, out.keySuffix);
+        if (!skip_tombstones || !isTombstone(key_out)) return true;
+    }
+    return false;
+}
+
+bool PackedBtreeNode::findLiveFloor(const SizedBuf& key,
+                                    std::string& key_out,
+                                    EntryView& out) const
+{
+    bool found = findFloorInBinary(key, true, key_out, out);
 
     // From `dirtyMap`. If a key exists in both, the one in `dirtyMap` wins.
     auto dirty =
@@ -285,16 +302,7 @@ bool PackedBtreeNode::findLiveFloor(const SizedBuf& key,
 bool PackedBtreeNode::findLiveFirst(std::string& key_out,
                                     EntryView& out) const
 {
-    // From `binary`: the first key, skipping tombstones.
-    bool found = false;
-    for (size_t idx = 0; idx < numBinaryKeys; ++idx) {
-        readBinaryEntry(idx, out);
-        key_out = join_split_key(out.keyPrefix, out.keySuffix);
-        if (!isTombstone(key_out)) {
-            found = true;
-            break;
-        }
-    }
+    bool found = findFirstInBinary(true, key_out, out);
 
     // From `dirtyMap`. If a key exists in both, the one in `dirtyMap` wins.
     auto dirty = dirtyMap.begin();
@@ -539,7 +547,9 @@ PackedBtreeStatus PackedBtreeNode::encode(SizedBuf& encoded_out) {
     return PackedBtreeStatus::OK;
 }
 
-PackedBtreeStatus PackedBtreeNode::decode(const SizedBuf& encoded) {
+PackedBtreeStatus PackedBtreeNode::getNodeLength(const SizedBuf& encoded,
+                                                 size_t& length_out)
+{
     const uint8_t* src = static_cast<const uint8_t*>(encoded.data);
     if (!src || encoded.size < HEADER_SIZE) {
         return PackedBtreeStatus::CORRUPTED_NODE;
@@ -549,15 +559,29 @@ PackedBtreeStatus PackedBtreeNode::decode(const SizedBuf& encoded) {
         return PackedBtreeStatus::INVALID_MAGIC;
     }
 
-    // The given binary can be bigger than the node, so read the node length
-    // first, to know the range to verify and keep.
     Status s;
     RwSerializer header(const_cast<uint8_t*>(src), HEADER_SIZE);
     header.pos(NODE_LENGTH_OFFSET);
-    size_t size = header.getU32(s);
-    if (size < HEADER_SIZE || size > encoded.size) {
+    size_t length = header.getU32(s);
+    if (length < HEADER_SIZE) {
         return PackedBtreeStatus::CORRUPTED_NODE;
     }
+    length_out = length;
+    return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtreeNode::decode(const SizedBuf& encoded) {
+    // The given binary can be bigger than the node, so read the node length
+    // first, to know the range to verify and keep.
+    size_t size = 0;
+    PackedBtreeStatus ps = getNodeLength(encoded, size);
+    if (!ps) return ps;
+    if (size > encoded.size) {
+        return PackedBtreeStatus::CORRUPTED_NODE;
+    }
+
+    const uint8_t* src = static_cast<const uint8_t*>(encoded.data);
+    Status s;
 
     RwSerializer rws(const_cast<uint8_t*>(src), size);
     rws.pos(CRC_OFFSET);
@@ -730,6 +754,19 @@ PackedBtreeStatus PackedBtreeNode::get(const SizedBuf& key,
                                        SizedBuf* value_out) const
 {
     EntryView entry;
+    if (!findInBinary(key, entry)) {
+        return PackedBtreeStatus::KEY_NOT_FOUND;
+    }
+    exportEntry(entry, seq_num_out, meta_out, value_out);
+    return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtreeNode::getLatest(const SizedBuf& key,
+                                             uint64_t* seq_num_out,
+                                             SizedBuf* meta_out,
+                                             SizedBuf* value_out) const
+{
+    EntryView entry;
     if (!findLive(key, entry)) {
         return PackedBtreeStatus::KEY_NOT_FOUND;
     }
@@ -745,6 +782,22 @@ PackedBtreeStatus PackedBtreeNode::getFloor(const SizedBuf& key,
 {
     std::string found_key;
     EntryView entry;
+    if (!findFloorInBinary(key, false, found_key, entry)) {
+        return PackedBtreeStatus::KEY_NOT_FOUND;
+    }
+    if (key_out) key_out->swap(found_key);
+    exportEntry(entry, seq_num_out, meta_out, value_out);
+    return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtreeNode::getFloorLatest(const SizedBuf& key,
+                                                  std::string* key_out,
+                                                  uint64_t* seq_num_out,
+                                                  SizedBuf* meta_out,
+                                                  SizedBuf* value_out) const
+{
+    std::string found_key;
+    EntryView entry;
     if (!findLiveFloor(key, found_key, entry)) {
         return PackedBtreeStatus::KEY_NOT_FOUND;
     }
@@ -757,6 +810,21 @@ PackedBtreeStatus PackedBtreeNode::getFirst(std::string* key_out,
                                             uint64_t* seq_num_out,
                                             SizedBuf* meta_out,
                                             SizedBuf* value_out) const
+{
+    std::string found_key;
+    EntryView entry;
+    if (!findFirstInBinary(false, found_key, entry)) {
+        return PackedBtreeStatus::KEY_NOT_FOUND;
+    }
+    if (key_out) key_out->swap(found_key);
+    exportEntry(entry, seq_num_out, meta_out, value_out);
+    return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtreeNode::getFirstLatest(std::string* key_out,
+                                                  uint64_t* seq_num_out,
+                                                  SizedBuf* meta_out,
+                                                  SizedBuf* value_out) const
 {
     std::string found_key;
     EntryView entry;

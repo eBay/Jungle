@@ -421,10 +421,8 @@ int single_node_test() {
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
            tree.remove(SizedBuf(make_key(2))).getValue());
 
-    CHK_Z(verify_tree(tree, model, {"", "x", make_key(2)}));
-
-    // Outputs can be `nullptr`.
-    CHK_Z(tree.get(SizedBuf(make_key(0)), nullptr, nullptr, nullptr));
+    // Nothing is visible to readers before commit.
+    CHK_Z(verify_tree(tree, Model(), {"", "x", make_key(0), make_key(2)}));
 
     // The root is always in memory.
     CHK_Z(fops.numReads);
@@ -432,7 +430,22 @@ int single_node_test() {
     CHK_Z(tree.commit());
     CHK_EQ((size_t)1, fops.numAppends);
     CHK_Z(verify_tree(tree, model, {"", "x", make_key(2)}));
+
+    // Outputs can be `nullptr`.
+    CHK_Z(tree.get(SizedBuf(make_key(0)), nullptr, nullptr, nullptr));
+
+    // The committed root is also in memory.
     CHK_Z(fops.numReads);
+
+    // Uncommitted changes are not visible to readers.
+    Model committed_model = model;
+    CHK_Z(tree.remove(SizedBuf(make_key(0))));
+    model.erase(make_key(0));
+    CHK_Z(tree.insert(SizedBuf("x"), 200, SizedBuf(), SizedBuf()));
+    model["x"] = MetaValue{200, "", ""};
+    CHK_Z(verify_tree(tree, committed_model, {"x"}));
+    CHK_Z(tree.commit());
+    CHK_Z(verify_tree(tree, model, {make_key(0)}));
 
     PackedBtree tree2(make_options(fops));
     CHK_Z(tree2.open(tree.getHeader().rootOffset));
@@ -473,18 +486,26 @@ int multi_level_test() {
     CHK_Z(tree.remove(SizedBuf(make_key(61))));
     model.erase(make_key(61));
 
-    // Dirty nodes are in memory, and not read again.
+    // Dirty nodes are in memory, and not read again by the writer.
     fops.resetCounters();
     for (const char* key: {"", "z"}) {
-        CHK_Z(tree.get(SizedBuf(key), nullptr, nullptr, nullptr));
+        CHK_EQ(PackedBtreeStatus::KEY_ALREADY_EXISTS,
+               tree.insert(SizedBuf(key), 0, SizedBuf(), SizedBuf())
+                   .getValue());
     }
-    CHK_Z(tree.get(SizedBuf(make_key(60)), nullptr, nullptr, nullptr));
-    CHK_Z(tree.get(SizedBuf(make_key(KEYS_PER_LEAF - 1)),
-                   nullptr, nullptr, nullptr));
+    CHK_EQ(PackedBtreeStatus::KEY_ALREADY_EXISTS,
+           tree.insert(SizedBuf(make_key(KEYS_PER_LEAF - 1)), 0,
+                       SizedBuf(), SizedBuf()).getValue());
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-           tree.get(SizedBuf(make_key(61)), nullptr, nullptr, nullptr)
-               .getValue());
+           tree.remove(SizedBuf(make_key(61))).getValue());
     CHK_Z(fops.numReads);
+
+    // Readers see the committed data only, read from the file even if
+    // the writer has the node in memory.
+    CHK_Z(verify_tree(tree, old_model, {"", "z"}));
+    fops.resetCounters();
+    CHK_Z(tree.get(SizedBuf(make_key(60)), nullptr, nullptr, nullptr));
+    CHK_EQ((size_t)2, fops.numReads);
 
     // Failed operations do not keep nodes in memory.
     size_t idx = 6 * KEYS_PER_LEAF;
@@ -495,10 +516,10 @@ int multi_level_test() {
            tree.insert(SizedBuf(make_key(idx)), 0, SizedBuf(), SizedBuf())
                .getValue());
     fops.resetCounters();
-    CHK_Z(tree.get(SizedBuf(make_key(idx)), nullptr, nullptr, nullptr));
+    CHK_EQ(PackedBtreeStatus::KEY_ALREADY_EXISTS,
+           tree.insert(SizedBuf(make_key(idx)), 0, SizedBuf(), SizedBuf())
+               .getValue());
     CHK_EQ((size_t)1, fops.numReads);
-
-    CHK_Z(verify_tree(tree, model, {"a", make_key(61), make_key(idx) + "x"}));
 
     // Dirty leaves (0, 2, 7), their parents (2), and the root.
     fops.resetCounters();
@@ -514,10 +535,13 @@ int multi_level_test() {
 
     // All nodes except for the root are freed.
     fops.resetCounters();
-    CHK_Z(tree.get(SizedBuf(make_key(60)), nullptr, nullptr, nullptr));
+    CHK_EQ(PackedBtreeStatus::KEY_ALREADY_EXISTS,
+           tree.insert(SizedBuf(make_key(60)), 0, SizedBuf(), SizedBuf())
+               .getValue());
     CHK_EQ((size_t)2, fops.numReads);
 
-    CHK_Z(verify_tree(tree, model, {"a", make_key(61)}));
+    CHK_Z(verify_tree(tree, model, {"a", make_key(61),
+                                    make_key(idx) + "x"}));
 
     PackedBtree tree2(make_options(fops));
     CHK_Z(tree2.open(new_root_offset));
@@ -529,9 +553,12 @@ int multi_level_test() {
     CHK_Z(tree3.open(root_offset));
     CHK_Z(verify_tree(tree3, old_model, {"", "z"}));
 
-    // Open discards uncommitted changes.
+    // Open discards uncommitted changes, so the key can be removed again.
     CHK_Z(tree2.remove(SizedBuf(make_key(0))));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           tree2.remove(SizedBuf(make_key(0))).getValue());
     CHK_Z(tree2.open(new_root_offset));
+    CHK_Z(tree2.remove(SizedBuf(make_key(0))));
     CHK_Z(verify_tree(tree2, model, {}));
     return 0;
 }
@@ -543,6 +570,8 @@ int random_ops_test() {
 
     PackedBtree tree(make_options(fops));
     CHK_Z(tree.open(root_offset));
+    // Readers see the last commit only.
+    Model committed_model = model;
 
     const size_t NUM_KEYS = NUM_LEAVES * KEYS_PER_LEAF;
     std::vector<std::string> keys;
@@ -609,20 +638,23 @@ int random_ops_test() {
                                            &meta_out, &value_out);
             SizedBuf::Holder h_meta(meta_out);
             SizedBuf::Holder h_value(value_out);
-            if (!exists) {
+            auto entry = committed_model.find(key);
+            if (entry == committed_model.end()) {
                 CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
             } else {
                 CHK_Z(s);
-                CHK_EQ(model[key].seqNum, seq_num_out);
-                CHK_EQ(model[key].meta, meta_out.toString());
-                CHK_EQ(model[key].value, value_out.toString());
+                CHK_EQ(entry->second.seqNum, seq_num_out);
+                CHK_EQ(entry->second.meta, meta_out.toString());
+                CHK_EQ(entry->second.value, value_out.toString());
             }
             break;
         }
         }
 
         if ((ii + 1) % 500 == 0) {
+            CHK_Z(verify_tree(tree, committed_model, keys));
             CHK_Z(tree.commit());
+            committed_model = model;
             CHK_Z(verify_tree(tree, model, keys));
 
             // Continue with a freshly opened tree from time to time.
@@ -687,6 +719,7 @@ int append_failure_test() {
         MemFileOps fops;
         Model model;
         uint64_t root_offset = build_tree(fops, model);
+        Model old_model = model;
 
         PackedBtree tree(make_options(fops));
         CHK_Z(tree.open(root_offset));
@@ -701,13 +734,17 @@ int append_failure_test() {
         fops.appendsBeforeFailure = num_appends;
         CHK_EQ(PackedBtreeStatus::ERROR, tree.commit().getValue());
 
-        // The header is not changed, and all changes are kept.
+        // The header is not changed, and readers still see the old data,
+        // even if the root of the writer has been encoded.
         CHK_EQ(root_offset, tree.getHeader().rootOffset);
-        CHK_Z(verify_tree(tree, model, {}));
+        CHK_Z(verify_tree(tree, old_model, {}));
+
+        // All changes are kept in memory.
         fops.resetCounters();
         for (size_t idx: dirty_keys) {
-            CHK_Z(tree.get(SizedBuf(make_key(idx)),
-                           nullptr, nullptr, nullptr));
+            CHK_EQ(PackedBtreeStatus::KEY_ALREADY_EXISTS,
+                   tree.insert(SizedBuf(make_key(idx)), 0,
+                               SizedBuf(), SizedBuf()).getValue());
         }
         CHK_Z(fops.numReads);
 
@@ -732,20 +769,27 @@ int corruption_test() {
     CHK_Z(leaf.insert(SizedBuf("k"), 1, SizedBuf(), SizedBuf("v")));
     uint64_t leaf_offset = append_node(fops, leaf);
 
-    auto chk_get = [&](uint64_t root_offset) {
+    // Both readers and the writer should detect corruption.
+    auto chk = [&](uint64_t root_offset,
+                   PackedBtreeStatus::Value expected) -> int {
         PackedBtree tree(make_options(fops));
-        PackedBtreeStatus s = tree.open(root_offset);
-        if (!s) return s;
-        return tree.get(SizedBuf("k"), nullptr, nullptr, nullptr);
+        CHK_Z(tree.open(root_offset));
+        CHK_EQ(expected,
+               tree.get(SizedBuf("k"), nullptr, nullptr, nullptr)
+                   .getValue());
+        CHK_EQ(expected,
+               tree.insert(SizedBuf("k0"), 0, SizedBuf(), SizedBuf())
+                   .getValue());
+        return 0;
     };
 
     {   // Valid.
         uint64_t root = append_non_terminal(fops, 2, {{"k", leaf_offset}});
-        CHK_Z(chk_get(root));
+        CHK_Z(chk(root, PackedBtreeStatus::OK));
     }
     {   // Height of the child is not the height of its parent - 1.
         uint64_t root = append_non_terminal(fops, 3, {{"k", leaf_offset}});
-        CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE, chk_get(root).getValue());
+        CHK_Z(chk(root, PackedBtreeStatus::CORRUPTED_NODE));
     }
     {   // Child offset longer than 8 bytes.
         PackedBtreeNode node;
@@ -753,17 +797,17 @@ int corruption_test() {
         CHK_Z(node.insert(SizedBuf("k"), 0, SizedBuf(),
                           SizedBuf(std::string(9, '\0'))));
         uint64_t root = append_node(fops, node);
-        CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE, chk_get(root).getValue());
+        CHK_Z(chk(root, PackedBtreeStatus::CORRUPTED_NODE));
     }
     {   // Empty non-terminal node.
         PackedBtreeNode node;
         CHK_Z(node.setHeight(2));
         uint64_t root = append_node(fops, node);
-        CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE, chk_get(root).getValue());
+        CHK_Z(chk(root, PackedBtreeStatus::CORRUPTED_NODE));
     }
     {   // Child offset pointing to the middle of a node.
         uint64_t root = append_non_terminal(fops, 2, {{"k", leaf_offset + 1}});
-        CHK_EQ(PackedBtreeStatus::INVALID_MAGIC, chk_get(root).getValue());
+        CHK_Z(chk(root, PackedBtreeStatus::INVALID_MAGIC));
     }
     return 0;
 }
@@ -801,14 +845,16 @@ static int do_split_test(InsertOrder order) {
                           SizedBuf(mv.meta), SizedBuf(mv.value)));
         model[key] = mv;
 
-        // The first half is in memory only, without commit.
+        // The first half is in memory only, without commit,
+        // so nothing is visible to readers.
         if (ii + 1 == NUM_KEYS / 2) {
             CHK_GT((int)tree.getHeight(), 2);
-            CHK_Z(verify_tree(tree, model, {"", "z"}));
+            CHK_Z(verify_tree(tree, Model(), {"", "z", key}));
             CHK_Z(fops.numReads);
             CHK_Z(fops.numAppends);
             CHK_Z(tree.commit());
             CHK_Z(check_tree(fops, opt, true, tree, model));
+            CHK_Z(verify_tree(tree, model, {"", "z"}));
         }
         // Then commit from time to time.
         if (ii >= NUM_KEYS / 2 && (ii + 1) % 300 == 0) {
@@ -850,6 +896,7 @@ int split_cascade_test() {
     PackedBtreeOptions opt = make_options(fops, 1, 1);
     PackedBtree tree(opt);
     Model model;
+    Model committed_model;
 
     std::mt19937 rng(1234);
     uint8_t prev_height = tree.getHeight();
@@ -868,9 +915,11 @@ int split_cascade_test() {
         prev_height = tree.getHeight();
 
         if ((ii + 1) % 50 == 0) {
-            CHK_Z(verify_tree(tree, model, {}));
+            CHK_Z(verify_tree(tree, committed_model, {}));
             CHK_Z(tree.commit());
+            committed_model = model;
             CHK_Z(check_tree(fops, opt, false, tree, model));
+            CHK_Z(verify_tree(tree, model, {}));
         }
     }
     CHK_GT(num_root_splits, (size_t)5);
@@ -894,6 +943,7 @@ int update_split_test() {
     }
     CHK_Z(tree.commit());
     CHK_EQ(1, (int)tree.getHeight());
+    Model committed_model = model;
 
     // Bigger values make the node exceed the max size.
     for (size_t ii = 0; ii < 10; ++ii) {
@@ -905,9 +955,10 @@ int update_split_test() {
         model[key].value = value;
     }
     CHK_EQ(2, (int)tree.getHeight());
-    CHK_Z(verify_tree(tree, model, {}));
+    CHK_Z(verify_tree(tree, committed_model, {}));
     CHK_Z(tree.commit());
     CHK_Z(check_tree(fops, opt, true, tree, model));
+    CHK_Z(verify_tree(tree, model, {}));
     return 0;
 }
 
@@ -927,12 +978,60 @@ int big_record_test() {
     CHK_Z(tree.insert(SizedBuf("k2"), 2, SizedBuf(), SizedBuf(big_value)));
     model["k2"] = MetaValue{2, "", big_value};
     CHK_EQ(2, (int)tree.getHeight());
-    CHK_Z(verify_tree(tree, model, {"k0", "k3"}));
+    CHK_Z(verify_tree(tree, Model(), {"k0", "k1", "k2", "k3"}));
 
     CHK_Z(tree.commit());
+    CHK_Z(verify_tree(tree, model, {"k0", "k3"}));
     WalkStats stats;
     CHK_Z(check_tree(fops, opt, true, tree, model, &stats));
     CHK_EQ((size_t)3, stats.numNodes);
+    return 0;
+}
+
+int upsert_test() {
+    MemFileOps fops;
+    PackedBtreeOptions opt = make_options(fops, 256, 256);
+    PackedBtree tree(opt);
+    Model model;
+    Model committed_model;
+
+    std::mt19937 rng(1234);
+    for (size_t ii = 0; ii < 5000; ++ii) {
+        // Keys get smaller over time, so that new keys are often smaller
+        // than all keys in the tree, lowering separator keys.
+        std::string key = make_key(10000 - ii - rng() % 1000);
+        if (rng() % 5 == 0) {
+            PackedBtreeStatus s = tree.remove(SizedBuf(key));
+            if (model.erase(key)) {
+                CHK_Z(s);
+            } else {
+                CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
+            }
+        } else {
+            // Both insert and update, replacing meta and value.
+            MetaValue mv{rng(),
+                         (rng() % 2) ? std::string(rng() % 8, 'm') : "",
+                         (rng() % 2) ? std::to_string(rng()) : ""};
+            CHK_Z(tree.upsert(SizedBuf(key), mv.seqNum,
+                              SizedBuf(mv.meta), SizedBuf(mv.value)));
+            model[key] = mv;
+        }
+
+        if ((ii + 1) % 500 == 0) {
+            CHK_Z(verify_tree(tree, committed_model, {}));
+            CHK_Z(tree.commit());
+            committed_model = model;
+            CHK_Z(check_tree(fops, opt, false, tree, model));
+            CHK_Z(verify_tree(tree, model, {}));
+        }
+    }
+    CHK_GT((int)tree.getHeight(), 2);
+
+    // Key too long.
+    std::string long_key(PackedBtreeNode::MAX_KEY_SIZE + 1, 'k');
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS,
+           tree.upsert(SizedBuf(long_key), 0, SizedBuf(), SizedBuf())
+               .getValue());
     return 0;
 }
 
@@ -941,6 +1040,7 @@ int random_split_ops_test() {
     PackedBtreeOptions opt = make_options(fops, 512, 256);
     PackedBtree tree(opt);
     Model model;
+    Model committed_model;
 
     std::vector<std::string> keys;
     for (size_t ii = 0; ii < 3000; ++ii) keys.push_back(make_key(ii));
@@ -995,11 +1095,12 @@ int random_split_ops_test() {
             uint64_t seq_num_out = 0;
             PackedBtreeStatus s =
                 tree.get(SizedBuf(key), &seq_num_out, nullptr, nullptr);
-            if (!exists) {
+            auto entry = committed_model.find(key);
+            if (entry == committed_model.end()) {
                 CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
             } else {
                 CHK_Z(s);
-                CHK_EQ(model[key].seqNum, seq_num_out);
+                CHK_EQ(entry->second.seqNum, seq_num_out);
             }
             break;
         }
@@ -1014,10 +1115,11 @@ int random_split_ops_test() {
             if (!s) {
                 CHK_EQ(PackedBtreeStatus::ERROR, s.getValue());
                 CHK_EQ(prev_root_offset, tree.getHeader().rootOffset);
-                CHK_Z(verify_tree(tree, model, {}));
+                CHK_Z(verify_tree(tree, committed_model, {}));
                 CHK_Z(tree.commit());
                 num_commit_failures++;
             }
+            committed_model = model;
             CHK_Z(check_tree(fops, opt, true, tree, model));
             CHK_Z(verify_tree(tree, model, {}));
 
@@ -1053,6 +1155,7 @@ int main(int argc, char** argv) {
     ts.doTest("update split test", update_split_test);
     ts.doTest("big record test", big_record_test);
     ts.doTest("random split ops test", random_split_ops_test);
+    ts.doTest("upsert test", upsert_test);
 
     return 0;
 }

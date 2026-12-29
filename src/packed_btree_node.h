@@ -108,6 +108,18 @@ public:
     PackedBtreeStatus decode(const SizedBuf& encoded);
 
     /**
+     * Read the node length from the header of the given binary, without
+     * verifying the rest of the node. The binary should have at least
+     * `HEADER_SIZE` bytes, but does not need to have the entire node.
+     *
+     * Returns `INVALID_MAGIC` if the magic number is not `PACK`, or
+     * `CORRUPTED_NODE` if the binary is smaller than `HEADER_SIZE` or
+     * the node length is smaller than `HEADER_SIZE`.
+     */
+    static PackedBtreeStatus getNodeLength(const SizedBuf& encoded,
+                                           size_t& length_out);
+
+    /**
      * Height of this node in the tree. 1 is the bottom-most.
      */
     uint8_t getHeight() const { return height; }
@@ -145,8 +157,20 @@ public:
      */
     PackedBtreeStatus remove(const SizedBuf& key);
 
+    /*
+     * Lookups for readers and writers.
+     *
+     * The binary is the last committed version of this node, while the
+     * dirty map has uncommitted modifications that only the writer should
+     * see. Hence the lookups for readers (`get()`, `getFloor()`, and
+     * `getFirst()`) see the binary only, and those for the writer
+     * (`getLatest()`, `getFloorLatest()`, and `getFirstLatest()`) see the
+     * dirty map on top of the binary.
+     */
+
     /**
-     * Find the given key, from the dirty map first and then the binary.
+     * Find the given key in the binary only, for readers.
+     * Returns `KEY_NOT_FOUND` if the key does not exist.
      *
      * Returned meta and value refer to the memory owned by this node,
      * valid until the next non-const call.
@@ -161,7 +185,17 @@ public:
                           SizedBuf* value_out) const;
 
     /**
-     * Find the largest key that is equal to or smaller than the given key.
+     * Same as `get()`, but including the dirty map, for the writer:
+     * from the dirty map first and then the binary.
+     */
+    PackedBtreeStatus getLatest(const SizedBuf& key,
+                                uint64_t* seq_num_out,
+                                SizedBuf* meta_out,
+                                SizedBuf* value_out) const;
+
+    /**
+     * Find the largest key that is equal to or smaller than the given key,
+     * in the binary only, for readers.
      * Returns `KEY_NOT_FOUND` if there is no such key.
      *
      * Returned meta and value refer to the memory owned by this node,
@@ -179,8 +213,17 @@ public:
                                SizedBuf* value_out) const;
 
     /**
-     * Find the smallest key in this node.
-     * Returns `KEY_NOT_FOUND` if the node is empty.
+     * Same as `getFloor()`, but including the dirty map, for the writer.
+     */
+    PackedBtreeStatus getFloorLatest(const SizedBuf& key,
+                                     std::string* key_out,
+                                     uint64_t* seq_num_out,
+                                     SizedBuf* meta_out,
+                                     SizedBuf* value_out) const;
+
+    /**
+     * Find the smallest key in the binary only, for readers.
+     * Returns `KEY_NOT_FOUND` if there is no key.
      *
      * Outputs are the same as `getFloor()`.
      */
@@ -188,6 +231,23 @@ public:
                                uint64_t* seq_num_out,
                                SizedBuf* meta_out,
                                SizedBuf* value_out) const;
+
+    /**
+     * Same as `getFirst()`, but including the dirty map, for the writer.
+     */
+    PackedBtreeStatus getFirstLatest(std::string* key_out,
+                                     uint64_t* seq_num_out,
+                                     SizedBuf* meta_out,
+                                     SizedBuf* value_out) const;
+
+    /**
+     * The last encoded or decoded binary, owned by this node.
+     * Valid until the next `encode()` or `decode()`.
+     * Empty if never encoded or decoded.
+     */
+    SizedBuf getBinary() const {
+        return SizedBuf(binary.size(), const_cast<uint8_t*>(binary.data()));
+    }
 
     /**
      * Number of keys in this node, including the dirty map.
@@ -257,6 +317,15 @@ private:
     bool findInBinary(const SizedBuf& key, EntryView& out) const;
 
     bool findLive(const SizedBuf& key, EntryView& out) const;
+
+    bool findFloorInBinary(const SizedBuf& key,
+                           bool skip_tombstones,
+                           std::string& key_out,
+                           EntryView& out) const;
+
+    bool findFirstInBinary(bool skip_tombstones,
+                           std::string& key_out,
+                           EntryView& out) const;
 
     bool findLiveFloor(const SizedBuf& key,
                        std::string& key_out,

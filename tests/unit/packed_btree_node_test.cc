@@ -80,15 +80,21 @@ static std::string longest_common_prefix(const std::string& a,
     return a.substr(0, len);
 }
 
+// Verify the node against the model, with the lookups for the writer if
+// `latest` is true, or those for readers otherwise.
 static int verify_node(const PackedBtreeNode& node,
                        const Model& model,
-                       const std::vector<std::string>& keys)
+                       const std::vector<std::string>& keys,
+                       bool latest = true)
 {
     for (const std::string& key: keys) {
         uint64_t seq_num_out = 0;
         SizedBuf meta_out, value_out;
         PackedBtreeStatus s =
-            node.get(SizedBuf(key), &seq_num_out, &meta_out, &value_out);
+            latest
+            ? node.getLatest(SizedBuf(key), &seq_num_out,
+                             &meta_out, &value_out)
+            : node.get(SizedBuf(key), &seq_num_out, &meta_out, &value_out);
 
         auto entry = model.find(key);
         if (entry == model.end()) {
@@ -107,9 +113,12 @@ static int verify_node(const PackedBtreeNode& node,
             std::string key_out;
             uint64_t seq_num_out = 0;
             SizedBuf meta_out, value_out;
-            PackedBtreeStatus s = node.getFloor(SizedBuf(probe), &key_out,
-                                                &seq_num_out, &meta_out,
-                                                &value_out);
+            PackedBtreeStatus s =
+                latest
+                ? node.getFloorLatest(SizedBuf(probe), &key_out,
+                                      &seq_num_out, &meta_out, &value_out)
+                : node.getFloor(SizedBuf(probe), &key_out,
+                                &seq_num_out, &meta_out, &value_out);
 
             auto entry = model.upper_bound(probe);
             if (entry == model.begin()) {
@@ -129,7 +138,9 @@ static int verify_node(const PackedBtreeNode& node,
     uint64_t seq_num_out = 0;
     SizedBuf meta_out, value_out;
     PackedBtreeStatus s =
-        node.getFirst(&key_out, &seq_num_out, &meta_out, &value_out);
+        latest
+        ? node.getFirstLatest(&key_out, &seq_num_out, &meta_out, &value_out)
+        : node.getFirst(&key_out, &seq_num_out, &meta_out, &value_out);
     if (model.empty()) {
         CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
     } else {
@@ -241,7 +252,8 @@ int empty_node_test() {
     PackedBtreeNode node2;
     CHK_Z(node2.decode(encoded));
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-           node2.get(SizedBuf("a"), nullptr, nullptr, nullptr).getValue());
+           node2.getLatest(SizedBuf("a"), nullptr, nullptr, nullptr)
+               .getValue());
     return 0;
 }
 
@@ -301,21 +313,22 @@ int basic_ops_test() {
     CHK_Z(node.insert(SizedBuf("k2"), 2, SizedBuf("m2"), SizedBuf("v2")));
     CHK_EQ(PackedBtreeStatus::KEY_ALREADY_EXISTS,
            node.insert(SizedBuf("k1"), 3, SizedBuf(), SizedBuf()).getValue());
-    CHK_Z(node.get(SizedBuf("k1"), &seq_num_out, &meta_out, &value_out));
+    CHK_Z(node.getLatest(SizedBuf("k1"), &seq_num_out, &meta_out, &value_out));
     CHK_EQ((uint64_t)1, seq_num_out);
     CHK_EQ(std::string("m1"), to_str(meta_out));
     CHK_EQ(std::string("v1"), to_str(value_out));
 
     SizedBuf new_meta("M2");
     CHK_Z(node.update(SizedBuf("k2"), 4, &new_meta, nullptr));
-    CHK_Z(node.get(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
+    CHK_Z(node.getLatest(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
     CHK_EQ((uint64_t)4, seq_num_out);
     CHK_EQ(std::string("M2"), to_str(meta_out));
     CHK_EQ(std::string("v2"), to_str(value_out));
 
     CHK_Z(node.remove(SizedBuf("k1")));
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-           node.get(SizedBuf("k1"), nullptr, nullptr, nullptr).getValue());
+           node.getLatest(SizedBuf("k1"), nullptr, nullptr, nullptr)
+               .getValue());
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
            node.remove(SizedBuf("k1")).getValue());
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
@@ -323,7 +336,7 @@ int basic_ops_test() {
 
     // Update the sequence number only.
     CHK_Z(node.update(SizedBuf("k2"), 5, nullptr, nullptr));
-    CHK_Z(node.get(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
+    CHK_Z(node.getLatest(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
     CHK_EQ((uint64_t)5, seq_num_out);
     CHK_EQ(std::string("M2"), to_str(meta_out));
     CHK_EQ(std::string("v2"), to_str(value_out));
@@ -335,8 +348,9 @@ int basic_ops_test() {
     PackedBtreeNode node2;
     CHK_Z(node2.decode(encoded));
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-           node2.get(SizedBuf("k1"), nullptr, nullptr, nullptr).getValue());
-    CHK_Z(node2.get(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
+           node2.getLatest(SizedBuf("k1"), nullptr, nullptr, nullptr)
+               .getValue());
+    CHK_Z(node2.getLatest(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
     CHK_EQ((uint64_t)5, seq_num_out);
     CHK_EQ(std::string("M2"), to_str(meta_out));
     CHK_EQ(std::string("v2"), to_str(value_out));
@@ -344,7 +358,7 @@ int basic_ops_test() {
     // Update the value only of a key in the binary.
     SizedBuf new_value("V2");
     CHK_Z(node2.update(SizedBuf("k2"), 6, nullptr, &new_value));
-    CHK_Z(node2.get(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
+    CHK_Z(node2.getLatest(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
     CHK_EQ((uint64_t)6, seq_num_out);
     CHK_EQ(std::string("M2"), to_str(meta_out));
     CHK_EQ(std::string("V2"), to_str(value_out));
@@ -352,9 +366,10 @@ int basic_ops_test() {
     // Remove a key in the binary, and then insert it again.
     CHK_Z(node2.remove(SizedBuf("k2")));
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-           node2.get(SizedBuf("k2"), nullptr, nullptr, nullptr).getValue());
+           node2.getLatest(SizedBuf("k2"), nullptr, nullptr, nullptr)
+               .getValue());
     CHK_Z(node2.insert(SizedBuf("k2"), 7, SizedBuf(), SizedBuf()));
-    CHK_Z(node2.get(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
+    CHK_Z(node2.getLatest(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
     CHK_EQ((uint64_t)7, seq_num_out);
     CHK_EQ((uint32_t)0, meta_out.size);
     CHK_EQ((uint32_t)0, value_out.size);
@@ -365,17 +380,17 @@ int basic_ops_test() {
     CHK_Z(node2.encode(encoded));
     PackedBtreeNode node3;
     CHK_Z(node3.decode(encoded));
-    CHK_Z(node3.get(SizedBuf(), &seq_num_out, &meta_out, nullptr));
+    CHK_Z(node3.getLatest(SizedBuf(), &seq_num_out, &meta_out, nullptr));
     CHK_EQ(UINT64_MAX, seq_num_out);
     CHK_EQ(std::string("m0"), to_str(meta_out));
-    CHK_Z(node3.get(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
+    CHK_Z(node3.getLatest(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
     CHK_EQ((uint64_t)7, seq_num_out);
     CHK_EQ((uint32_t)0, meta_out.size);
     CHK_EQ((uint32_t)0, value_out.size);
 
     // Re-decode its own binary.
     CHK_Z(node3.decode(encoded));
-    CHK_Z(node3.get(SizedBuf("k2"), nullptr, nullptr, nullptr));
+    CHK_Z(node3.getLatest(SizedBuf("k2"), nullptr, nullptr, nullptr));
     return 0;
 }
 
@@ -385,6 +400,8 @@ static int do_random_ops(const std::vector<std::string>& keys,
 {
     PackedBtreeNode node;
     Model model;
+    // Model of the last encoded binary, which readers see.
+    Model binary_model;
     std::mt19937 rng(1234);
 
     for (size_t ii = 0; ii < num_ops; ++ii) {
@@ -441,8 +458,8 @@ static int do_random_ops(const std::vector<std::string>& keys,
         default: {
             uint64_t seq_num_out = 0;
             SizedBuf meta_out, value_out;
-            PackedBtreeStatus s = node.get(SizedBuf(key), &seq_num_out,
-                                           &meta_out, &value_out);
+            PackedBtreeStatus s = node.getLatest(SizedBuf(key), &seq_num_out,
+                                                 &meta_out, &value_out);
             if (!exists) {
                 CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
             } else {
@@ -459,6 +476,7 @@ static int do_random_ops(const std::vector<std::string>& keys,
 
         if ((ii + 1) % encode_interval == 0) {
             CHK_Z(verify_node(node, model, keys));
+            CHK_Z(verify_node(node, binary_model, keys, false));
 
             // Not underestimated, except for a single key whose
             // common prefix length takes one more byte.
@@ -468,6 +486,8 @@ static int do_random_ops(const std::vector<std::string>& keys,
             CHK_GTEQ(estimated + 1, (size_t)encoded.size);
             CHK_EQ((size_t)encoded.size, node.getEstimatedSize());
             CHK_Z(verify_node(node, model, keys));
+            binary_model = model;
+            CHK_Z(verify_node(node, binary_model, keys, false));
 
             std::string expected_prefix;
             if (!model.empty()) {
@@ -481,6 +501,7 @@ static int do_random_ops(const std::vector<std::string>& keys,
             PackedBtreeNode decoded;
             CHK_Z(decoded.decode(SizedBuf(copied)));
             CHK_Z(verify_node(decoded, model, keys));
+            CHK_Z(verify_node(decoded, model, keys, false));
             CHK_Z(node.decode(SizedBuf(copied)));
         }
     }
@@ -514,10 +535,11 @@ int floor_first_test() {
 
     // Empty node.
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-           node.getFloor(SizedBuf("k"), &key_out, nullptr, nullptr, nullptr)
+           node.getFloorLatest(SizedBuf("k"), &key_out,
+                               nullptr, nullptr, nullptr)
                .getValue());
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-           node.getFirst(&key_out, nullptr, nullptr, nullptr).getValue());
+           node.getFirstLatest(&key_out, nullptr, nullptr, nullptr).getValue());
 
     // "kb", "kd", "kf" in the binary.
     CHK_Z(node.insert(SizedBuf("kb"), 1, SizedBuf(), SizedBuf("vb")));
@@ -527,61 +549,119 @@ int floor_first_test() {
     CHK_Z(node.encode(encoded));
 
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-           node.getFloor(SizedBuf("ka"), &key_out, nullptr, nullptr, nullptr)
+           node.getFloorLatest(SizedBuf("ka"), &key_out,
+                               nullptr, nullptr, nullptr)
                .getValue());
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-           node.getFloor(SizedBuf("k"), &key_out, nullptr, nullptr, nullptr)
+           node.getFloorLatest(SizedBuf("k"), &key_out,
+                               nullptr, nullptr, nullptr)
                .getValue());
-    CHK_Z(node.getFloor(SizedBuf("kb"), &key_out, &seq_num_out,
-                        nullptr, &value_out));
+    CHK_Z(node.getFloorLatest(SizedBuf("kb"), &key_out, &seq_num_out,
+                              nullptr, &value_out));
     CHK_EQ(std::string("kb"), key_out);
     CHK_EQ((uint64_t)1, seq_num_out);
     CHK_EQ(std::string("vb"), to_str(value_out));
-    CHK_Z(node.getFloor(SizedBuf("ke"), &key_out, nullptr, nullptr, nullptr));
+    CHK_Z(node.getFloorLatest(SizedBuf("ke"), &key_out,
+                              nullptr, nullptr, nullptr));
     CHK_EQ(std::string("kd"), key_out);
-    CHK_Z(node.getFloor(SizedBuf("z"), &key_out, nullptr, nullptr, nullptr));
+    CHK_Z(node.getFloorLatest(SizedBuf("z"), &key_out,
+                              nullptr, nullptr, nullptr));
     CHK_EQ(std::string("kf"), key_out);
-    CHK_Z(node.getFirst(&key_out, nullptr, nullptr, nullptr));
+    CHK_Z(node.getFirstLatest(&key_out, nullptr, nullptr, nullptr));
     CHK_EQ(std::string("kb"), key_out);
 
     // Tombstones in the binary are skipped.
     CHK_Z(node.remove(SizedBuf("kd")));
     CHK_Z(node.remove(SizedBuf("kb")));
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-           node.getFloor(SizedBuf("ke"), &key_out, nullptr, nullptr, nullptr)
+           node.getFloorLatest(SizedBuf("ke"), &key_out,
+                               nullptr, nullptr, nullptr)
                .getValue());
-    CHK_Z(node.getFloor(SizedBuf("kz"), &key_out, nullptr, nullptr, nullptr));
+    CHK_Z(node.getFloorLatest(SizedBuf("kz"), &key_out,
+                              nullptr, nullptr, nullptr));
     CHK_EQ(std::string("kf"), key_out);
-    CHK_Z(node.getFirst(&key_out, nullptr, nullptr, nullptr));
+    CHK_Z(node.getFirstLatest(&key_out, nullptr, nullptr, nullptr));
     CHK_EQ(std::string("kf"), key_out);
 
     // Keys in the dirty map, between and around the ones in the binary.
     CHK_Z(node.insert(SizedBuf("kc"), 4, SizedBuf(), SizedBuf("vc")));
     CHK_Z(node.insert(SizedBuf("a"), 5, SizedBuf(), SizedBuf("va")));
-    CHK_Z(node.getFloor(SizedBuf("ke"), &key_out, &seq_num_out,
-                        nullptr, &value_out));
+    CHK_Z(node.getFloorLatest(SizedBuf("ke"), &key_out, &seq_num_out,
+                              nullptr, &value_out));
     CHK_EQ(std::string("kc"), key_out);
     CHK_EQ((uint64_t)4, seq_num_out);
     CHK_EQ(std::string("vc"), to_str(value_out));
-    CHK_Z(node.getFirst(&key_out, nullptr, nullptr, nullptr));
+    CHK_Z(node.getFirstLatest(&key_out, nullptr, nullptr, nullptr));
     CHK_EQ(std::string("a"), key_out);
 
     // Updated key: the one in the dirty map wins.
     SizedBuf new_value("vf2");
     CHK_Z(node.update(SizedBuf("kf"), 6, nullptr, &new_value));
-    CHK_Z(node.getFloor(SizedBuf("kz"), &key_out, &seq_num_out,
-                        nullptr, &value_out));
+    CHK_Z(node.getFloorLatest(SizedBuf("kz"), &key_out, &seq_num_out,
+                              nullptr, &value_out));
     CHK_EQ(std::string("kf"), key_out);
     CHK_EQ((uint64_t)6, seq_num_out);
     CHK_EQ(std::string("vf2"), to_str(value_out));
 
     // Empty key is the smallest key.
     CHK_Z(node.insert(SizedBuf(), 7, SizedBuf(), SizedBuf()));
-    CHK_Z(node.getFirst(&key_out, &seq_num_out, nullptr, nullptr));
+    CHK_Z(node.getFirstLatest(&key_out, &seq_num_out, nullptr, nullptr));
     CHK_EQ(std::string(), key_out);
     CHK_EQ((uint64_t)7, seq_num_out);
-    CHK_Z(node.getFloor(SizedBuf("0"), &key_out, nullptr, nullptr, nullptr));
+    CHK_Z(node.getFloorLatest(SizedBuf("0"), &key_out,
+                              nullptr, nullptr, nullptr));
     CHK_EQ(std::string(), key_out);
+    return 0;
+}
+
+int reader_writer_test() {
+    PackedBtreeNode node;
+    CHK_Z(node.getBinary().size);
+
+    // Nothing is visible to readers before encode.
+    CHK_Z(node.insert(SizedBuf("k1"), 1, SizedBuf("m1"), SizedBuf("v1")));
+    CHK_Z(node.insert(SizedBuf("k3"), 3, SizedBuf("m3"), SizedBuf("v3")));
+    CHK_Z(node.getLatest(SizedBuf("k1"), nullptr, nullptr, nullptr));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node.get(SizedBuf("k1"), nullptr, nullptr, nullptr).getValue());
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node.getFloor(SizedBuf("k9"), nullptr, nullptr, nullptr, nullptr)
+               .getValue());
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           node.getFirst(nullptr, nullptr, nullptr, nullptr).getValue());
+
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+    CHK_EQ(encoded.size, node.getBinary().size);
+    CHK_EQ(encoded.data, node.getBinary().data);
+
+    // Modifications after encode: insert "k0" and "k2", update "k3",
+    // and remove "k1".
+    CHK_Z(node.insert(SizedBuf("k0"), 10, SizedBuf(), SizedBuf("v0")));
+    CHK_Z(node.insert(SizedBuf("k2"), 12, SizedBuf(), SizedBuf("v2")));
+    SizedBuf new_value("new");
+    CHK_Z(node.update(SizedBuf("k3"), 13, nullptr, &new_value));
+    CHK_Z(node.remove(SizedBuf("k1")));
+
+    Model writer_model = {
+        {"k0", {10, "", "v0"}},
+        {"k2", {12, "", "v2"}},
+        {"k3", {13, "m3", "new"}},
+    };
+    Model reader_model = {
+        {"k1", {1, "m1", "v1"}},
+        {"k3", {3, "m3", "v3"}},
+    };
+    std::vector<std::string> keys = {"", "k", "k0", "k1", "k2", "k3", "k4"};
+    CHK_Z(verify_node(node, writer_model, keys, true));
+    CHK_Z(verify_node(node, reader_model, keys, false));
+
+    // The binary is not changed until encode.
+    CHK_EQ(encoded.data, node.getBinary().data);
+
+    CHK_Z(node.encode(encoded));
+    CHK_Z(verify_node(node, writer_model, keys, true));
+    CHK_Z(verify_node(node, writer_model, keys, false));
     return 0;
 }
 
@@ -672,8 +752,8 @@ int split_test() {
     CHK_EQ(make_key(1), middle_key);
     CHK_EQ((size_t)1, node.getNumKeys());
     CHK_EQ((size_t)1, right2.getNumKeys());
-    CHK_Z(node.get(SizedBuf(make_key(0)), nullptr, nullptr, nullptr));
-    CHK_Z(right2.get(SizedBuf(make_key(1)), nullptr, nullptr, nullptr));
+    CHK_Z(node.getLatest(SizedBuf(make_key(0)), nullptr, nullptr, nullptr));
+    CHK_Z(right2.getLatest(SizedBuf(make_key(1)), nullptr, nullptr, nullptr));
     return 0;
 }
 
@@ -696,6 +776,7 @@ int random_split_test() {
         }
         SizedBuf encoded;
         CHK_Z(node.encode(encoded));
+        Model binary_model = model;
         for (size_t ii = 0; ii < rng() % 30; ++ii) {
             std::string key = make_key(rng() % 100);
             auto entry = model.find(key);
@@ -737,6 +818,11 @@ int random_split_test() {
         CHK_Z(verify_node(node, left_model, keys));
         CHK_Z(verify_node(right, right_model, keys));
 
+        // Readers still see the binary before split, and nothing in the
+        // new node until it is encoded.
+        CHK_Z(verify_node(node, binary_model, keys, false));
+        CHK_Z(verify_node(right, Model(), keys, false));
+
         // Estimation is still not underestimated.
         for (auto* nn: {&node, &right}) {
             size_t estimated = nn->getEstimatedSize();
@@ -745,6 +831,8 @@ int random_split_test() {
         }
         CHK_Z(verify_node(node, left_model, keys));
         CHK_Z(verify_node(right, right_model, keys));
+        CHK_Z(verify_node(node, left_model, keys, false));
+        CHK_Z(verify_node(right, right_model, keys, false));
     }
     return 0;
 }
@@ -763,14 +851,16 @@ int common_prefix_test() {
     CHK_Z(node2.decode(encoded));
     uint64_t seq_num_out = 0;
     SizedBuf meta_out;
-    CHK_Z(node2.get(SizedBuf("prefix_b"), &seq_num_out, &meta_out, nullptr));
+    CHK_Z(node2.getLatest(SizedBuf("prefix_b"), &seq_num_out, &meta_out,
+                          nullptr));
     CHK_EQ((uint64_t)1, seq_num_out);
     CHK_EQ(std::string("m1"), to_str(meta_out));
 
     // Keys not starting with the common prefix, or equal to it.
     for (const char* key: {"", "p", "prefix", "prefix_", "prefiy_a", "z"}) {
         CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-               node2.get(SizedBuf(key), nullptr, nullptr, nullptr).getValue());
+               node2.getLatest(SizedBuf(key), nullptr, nullptr, nullptr)
+                   .getValue());
     }
 
     // Keys shorter than the common prefix shrink it.
@@ -778,11 +868,12 @@ int common_prefix_test() {
     CHK_Z(node2.insert(SizedBuf("pre"), 5, SizedBuf(), SizedBuf()));
     CHK_Z(node2.encode(encoded));
     CHK_EQ(std::string("pre"), get_common_prefix(encoded));
-    CHK_Z(node2.get(SizedBuf("pre"), &seq_num_out, nullptr, nullptr));
+    CHK_Z(node2.getLatest(SizedBuf("pre"), &seq_num_out, nullptr, nullptr));
     CHK_EQ((uint64_t)5, seq_num_out);
-    CHK_Z(node2.get(SizedBuf("prefix_"), &seq_num_out, nullptr, nullptr));
+    CHK_Z(node2.getLatest(SizedBuf("prefix_"), &seq_num_out, nullptr, nullptr));
     CHK_EQ((uint64_t)4, seq_num_out);
-    CHK_Z(node2.get(SizedBuf("prefix_c"), &seq_num_out, &meta_out, nullptr));
+    CHK_Z(node2.getLatest(SizedBuf("prefix_c"), &seq_num_out, &meta_out,
+                          nullptr));
     CHK_EQ((uint64_t)2, seq_num_out);
     CHK_EQ(std::string("m2"), to_str(meta_out));
 
@@ -791,7 +882,7 @@ int common_prefix_test() {
     CHK_Z(node2.remove(SizedBuf("pre")));
     CHK_Z(node2.encode(encoded));
     CHK_EQ(std::string("prefix_"), get_common_prefix(encoded));
-    CHK_Z(node2.get(SizedBuf("prefix_"), &seq_num_out, nullptr, nullptr));
+    CHK_Z(node2.getLatest(SizedBuf("prefix_"), &seq_num_out, nullptr, nullptr));
     CHK_EQ((uint64_t)4, seq_num_out);
 
     // Keys on both sides with nothing in common.
@@ -814,7 +905,8 @@ int common_prefix_test() {
     CHK_Z(node3.encode(encoded));
     CHK_EQ(std::string("prefix_b"), get_common_prefix(encoded));
     SizedBuf value_out;
-    CHK_Z(node3.get(SizedBuf("prefix_b"), &seq_num_out, &meta_out, &value_out));
+    CHK_Z(node3.getLatest(SizedBuf("prefix_b"), &seq_num_out, &meta_out,
+                          &value_out));
     CHK_EQ((uint64_t)8, seq_num_out);
     CHK_EQ(std::string("m1"), to_str(meta_out));
     CHK_EQ(std::string("v1"), to_str(value_out));
@@ -930,12 +1022,12 @@ int corruption_test() {
 
     // Failed decodes should not affect the node.
     CHK_Z(node2.decode(SizedBuf(original)));
-    CHK_Z(node2.get(SizedBuf(make_key(0)), nullptr, nullptr, nullptr));
+    CHK_Z(node2.getLatest(SizedBuf(make_key(0)), nullptr, nullptr, nullptr));
     std::string bin = original;
     bin[0] = 'X';
     CHK_EQ(PackedBtreeStatus::INVALID_MAGIC,
            node2.decode(SizedBuf(bin)).getValue());
-    CHK_Z(node2.get(SizedBuf(make_key(0)), nullptr, nullptr, nullptr));
+    CHK_Z(node2.getLatest(SizedBuf(make_key(0)), nullptr, nullptr, nullptr));
     return 0;
 }
 
@@ -953,7 +1045,7 @@ int bigger_buffer_test() {
     CHK_Z(node2.decode(SizedBuf(bin)));
     uint64_t seq_num_out = 0;
     SizedBuf meta_out, value_out;
-    CHK_Z(node2.get(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
+    CHK_Z(node2.getLatest(SizedBuf("k2"), &seq_num_out, &meta_out, &value_out));
     CHK_EQ((uint64_t)2, seq_num_out);
     CHK_EQ(std::string("m2"), to_str(meta_out));
     CHK_EQ(std::string("v2"), to_str(value_out));
@@ -968,13 +1060,54 @@ int bigger_buffer_test() {
     CHK_Z(node3.encode(encoded));
     bin = original + to_str(encoded);
     CHK_Z(node2.decode(SizedBuf(bin)));
-    CHK_Z(node2.get(SizedBuf("k1"), nullptr, nullptr, nullptr));
+    CHK_Z(node2.getLatest(SizedBuf("k1"), nullptr, nullptr, nullptr));
     SizedBuf second(bin.size() - original.size(),
                     (void*)(bin.data() + original.size()));
     CHK_Z(node2.decode(second));
-    CHK_Z(node2.get(SizedBuf("k3"), nullptr, nullptr, nullptr));
+    CHK_Z(node2.getLatest(SizedBuf("k3"), nullptr, nullptr, nullptr));
     CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
-           node2.get(SizedBuf("k1"), nullptr, nullptr, nullptr).getValue());
+           node2.getLatest(SizedBuf("k1"), nullptr, nullptr, nullptr)
+               .getValue());
+    return 0;
+}
+
+int node_length_test() {
+    PackedBtreeNode node;
+    CHK_Z(node.insert(SizedBuf("k1"), 1, SizedBuf("m1"), SizedBuf("v1")));
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+    const std::string original = to_str(encoded);
+
+    // The header is enough, and trailing bytes are ignored.
+    size_t length = 0;
+    std::string header = original.substr(0, PackedBtreeNode::HEADER_SIZE);
+    CHK_Z(PackedBtreeNode::getNodeLength(SizedBuf(header), length));
+    CHK_EQ(original.size(), length);
+    std::string bin = original + std::string(100, 'x');
+    length = 0;
+    CHK_Z(PackedBtreeNode::getNodeLength(SizedBuf(bin), length));
+    CHK_EQ(original.size(), length);
+
+    // Smaller than the header.
+    CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
+           PackedBtreeNode::getNodeLength(
+               SizedBuf(header.substr(0, header.size() - 1)), length)
+           .getValue());
+    CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
+           PackedBtreeNode::getNodeLength(SizedBuf(), length).getValue());
+
+    // Invalid magic.
+    bin = header;
+    bin[0] = 'X';
+    CHK_EQ(PackedBtreeStatus::INVALID_MAGIC,
+           PackedBtreeNode::getNodeLength(SizedBuf(bin), length).getValue());
+
+    // Node length smaller than the header.
+    bin = header;
+    bin[14] = bin[15] = bin[16] = 0;
+    bin[17] = PackedBtreeNode::HEADER_SIZE - 1;
+    CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
+           PackedBtreeNode::getNodeLength(SizedBuf(bin), length).getValue());
     return 0;
 }
 
@@ -999,7 +1132,7 @@ int height_test() {
     PackedBtreeNode node2;
     CHK_Z(node2.decode(SizedBuf(height3)));
     CHK_EQ(3, (int)node2.getHeight());
-    CHK_Z(node2.get(SizedBuf("k"), nullptr, nullptr, nullptr));
+    CHK_Z(node2.getLatest(SizedBuf("k"), nullptr, nullptr, nullptr));
 
     // Failed decode does not change the height.
     std::string bin = height3;
@@ -1042,7 +1175,7 @@ int node_size_limit_test() {
     PackedBtreeNode node2;
     CHK_Z(node2.decode(encoded));
     SizedBuf value_out;
-    CHK_Z(node2.get(SizedBuf("k"), nullptr, nullptr, &value_out));
+    CHK_Z(node2.getLatest(SizedBuf("k"), nullptr, nullptr, &value_out));
     CHK_EQ(value, to_str(value_out));
 
     // One more entry does not fit in the small node,
@@ -1064,9 +1197,9 @@ int node_size_limit_test() {
     PackedBtreeNode node3;
     CHK_Z(node3.decode(encoded));
     SizedBuf meta_out;
-    CHK_Z(node3.get(SizedBuf(), nullptr, &meta_out, nullptr));
+    CHK_Z(node3.getLatest(SizedBuf(), nullptr, &meta_out, nullptr));
     CHK_EQ(std::string("m"), to_str(meta_out));
-    CHK_Z(node3.get(SizedBuf("k"), nullptr, nullptr, &value_out));
+    CHK_Z(node3.getLatest(SizedBuf("k"), nullptr, nullptr, &value_out));
     CHK_EQ(value, to_str(value_out));
 
     // Shrinking back to the small node.
@@ -1074,7 +1207,7 @@ int node_size_limit_test() {
     CHK_Z(node3.encode(encoded));
     CHK_EQ(PackedBtreeNode::MAX_SMALL_NODE_SIZE, (size_t)encoded.size);
     CHK_Z(get_flags(encoded));
-    CHK_Z(node3.get(SizedBuf("k"), nullptr, nullptr, &value_out));
+    CHK_Z(node3.getLatest(SizedBuf("k"), nullptr, nullptr, &value_out));
     CHK_EQ(value, to_str(value_out));
     return 0;
 }
@@ -1094,7 +1227,7 @@ int max_num_keys_test() {
     for (size_t ii = 0; ii < PackedBtreeNode::MAX_NUM_KEYS; ++ii) {
         std::string key = make_key(ii);
         uint64_t seq_num_out = 0;
-        CHK_Z(node2.get(SizedBuf(key), &seq_num_out, nullptr, nullptr));
+        CHK_Z(node2.getLatest(SizedBuf(key), &seq_num_out, nullptr, nullptr));
         CHK_EQ((uint64_t)ii, seq_num_out);
     }
 
@@ -1103,7 +1236,7 @@ int max_num_keys_test() {
     CHK_Z(node2.insert(SizedBuf(key), 0, SizedBuf(), SizedBuf()));
     CHK_EQ(PackedBtreeStatus::NODE_SIZE_EXCEEDED,
            node2.encode(encoded).getValue());
-    CHK_Z(node2.get(SizedBuf(key), nullptr, nullptr, nullptr));
+    CHK_Z(node2.getLatest(SizedBuf(key), nullptr, nullptr, nullptr));
     CHK_Z(node2.remove(SizedBuf(key)));
     CHK_Z(node2.encode(encoded));
     return 0;
@@ -1123,12 +1256,14 @@ int main(int argc, char** argv) {
     ts.doTest("random ops test", random_ops_test);
     ts.doTest("random ops short keys test", random_ops_short_keys_test);
     ts.doTest("floor first test", floor_first_test);
+    ts.doTest("reader writer test", reader_writer_test);
     ts.doTest("estimated size test", estimated_size_test);
     ts.doTest("split test", split_test);
     ts.doTest("random split test", random_split_test);
     ts.doTest("common prefix test", common_prefix_test);
     ts.doTest("corruption test", corruption_test);
     ts.doTest("bigger buffer test", bigger_buffer_test);
+    ts.doTest("node length test", node_length_test);
     ts.doTest("height test", height_test);
     ts.doTest("node size limit test", node_size_limit_test);
     ts.doTest("max num keys test", max_num_keys_test);
