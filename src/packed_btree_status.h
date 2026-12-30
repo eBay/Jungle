@@ -40,7 +40,7 @@ public:
         INVALID_SEQNUM          = -14,
         OUT_OF_RANGE            = -15,
         NOT_INITIALIZED         = -16,
-        NOT_IMPLEMENTED         = -17,
+        NO_SEQ_TREE             = -17,
 
         ERROR                   = -32768
     };
@@ -76,7 +76,7 @@ public:
         case INVALID_SEQNUM:        return "INVALID_SEQNUM";
         case OUT_OF_RANGE:          return "OUT_OF_RANGE";
         case NOT_INITIALIZED:       return "NOT_INITIALIZED";
-        case NOT_IMPLEMENTED:       return "NOT_IMPLEMENTED";
+        case NO_SEQ_TREE:           return "NO_SEQ_TREE";
         case ERROR:                 return "ERROR";
         default:                    return "UNKNOWN";
         }

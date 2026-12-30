@@ -321,6 +321,97 @@ static int read_seq_tree(const std::vector<uint8_t>& file,
     return 0;
 }
 
+using StoreItr = PackedBtreeStore::Iterator;
+
+// The key at the cursor should be `key`, with its record in `model`.
+static int check_cursor(StoreItr& itr,
+                        const Model& model,
+                        const std::string& key)
+{
+    auto entry = model.find(key);
+    CHK_TRUE(entry != model.end());
+
+    SizedBuf key_out, meta_out, value_out;
+    SizedBuf::Holder h_key(key_out);
+    SizedBuf::Holder h_meta(meta_out);
+    SizedBuf::Holder h_value(value_out);
+    uint64_t seq_num_out = 0;
+    CHK_Z(itr.get(&key_out, &seq_num_out, &meta_out, &value_out));
+    CHK_EQ(key, key_out.toString());
+    CHK_EQ(entry->second.seqNum, seq_num_out);
+    CHK_EQ(entry->second.meta, meta_out.toString());
+    CHK_EQ(entry->second.value, value_out.toString());
+
+    SizedBuf key_meta_out, meta_meta_out;
+    SizedBuf::Holder h_key_meta(key_meta_out);
+    SizedBuf::Holder h_meta_meta(meta_meta_out);
+    size_t value_size_out = 0;
+    CHK_Z(itr.getMeta(&key_meta_out, nullptr,
+                      &meta_meta_out, &value_size_out));
+    CHK_EQ(key, key_meta_out.toString());
+    CHK_EQ(entry->second.meta, meta_meta_out.toString());
+    CHK_EQ(entry->second.value.size(), value_size_out);
+    return 0;
+}
+
+// `getSN()` of each record in `model`, and of the sequence numbers right
+// after them, and the iteration by sequence number forward and backward.
+static int verify_seq_lookup(PackedBtreeStore& store, const Model& model) {
+    StoreItr itr;
+    if (!store.hasSeqTree()) {
+        CHK_EQ(PackedBtreeStatus::NO_SEQ_TREE,
+               store.getSN(1, nullptr, nullptr, nullptr).getValue());
+        CHK_EQ(PackedBtreeStatus::NO_SEQ_TREE,
+               itr.initSN(&store, 0, UINT64_MAX).getValue());
+        return 0;
+    }
+
+    // Sequence number -> key.
+    std::map<uint64_t, std::string> keys;
+    for (auto& entry: model) keys[entry.second.seqNum] = entry.first;
+
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           store.getSN(0, nullptr, nullptr, nullptr).getValue());
+    for (auto& entry: keys) {
+        const MetaValue& mv = model.at(entry.second);
+        SizedBuf key_out, meta_out, value_out;
+        SizedBuf::Holder h_key(key_out);
+        SizedBuf::Holder h_meta(meta_out);
+        SizedBuf::Holder h_value(value_out);
+        CHK_Z(store.getSN(entry.first, &key_out, &meta_out, &value_out));
+        CHK_EQ(entry.second, key_out.toString());
+        CHK_EQ(mv.meta, meta_out.toString());
+        CHK_EQ(mv.value, value_out.toString());
+
+        if (keys.count(entry.first + 1)) continue;
+        PackedBtreeStatus s =
+            store.getSN(entry.first + 1, nullptr, nullptr, nullptr);
+        CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND, s.getValue());
+    }
+
+    CHK_Z(itr.initSN(&store, 0, UINT64_MAX));
+    if (keys.empty()) {
+        CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+               itr.get(nullptr, nullptr, nullptr, nullptr).getValue());
+        CHK_EQ(PackedBtreeStatus::OUT_OF_RANGE, itr.next().getValue());
+        return 0;
+    }
+
+    for (auto entry = keys.begin(); entry != keys.end(); ++entry) {
+        if (entry != keys.begin()) CHK_Z(itr.next());
+        CHK_Z(check_cursor(itr, model, entry->second));
+    }
+    CHK_EQ(PackedBtreeStatus::OUT_OF_RANGE, itr.next().getValue());
+
+    CHK_Z(itr.gotoEnd());
+    for (auto entry = keys.rbegin(); entry != keys.rend(); ++entry) {
+        if (entry != keys.rbegin()) CHK_Z(itr.prev());
+        CHK_Z(check_cursor(itr, model, entry->second));
+    }
+    CHK_EQ(PackedBtreeStatus::OUT_OF_RANGE, itr.prev().getValue());
+    return 0;
+}
+
 // The sequence number tree of the last marker should have all records in
 // `model`, each of which points to its record in the key tree. If the store
 // does not have it, the marker should have the key tree only.
@@ -402,6 +493,8 @@ int empty_store_test() {
            store.del(SizedBuf("k")).getValue());
     CHK_EQ(PackedBtreeStatus::NOT_OPENED,
            store.get(SizedBuf("k"), nullptr, nullptr, nullptr).getValue());
+    CHK_EQ(PackedBtreeStatus::NOT_OPENED,
+           store.getSN(1, nullptr, nullptr, nullptr).getValue());
     CHK_EQ(PackedBtreeStatus::NOT_OPENED, store.commit().getValue());
     CHK_EQ(PackedBtreeStatus::NOT_OPENED, store.close().getValue());
 
@@ -421,6 +514,7 @@ int empty_store_test() {
     CHK_EQ(MARKER_SIZE * 2, file.size());
     CHK_EQ((size_t)3, fops.numWrites);
     CHK_Z(verify_seq_tree(fops, store, Model()));
+    CHK_Z(verify_seq_lookup(store, Model()));
     CHK_EQ((size_t)2, fops.numSyncs);
 
     // Nothing to commit.
@@ -605,39 +699,6 @@ int multi_level_test() {
     return 0;
 }
 
-using StoreItr = PackedBtreeStore::Iterator;
-
-// The key at the cursor should be `key`, with its record in `model`.
-static int check_cursor(StoreItr& itr,
-                        const Model& model,
-                        const std::string& key)
-{
-    auto entry = model.find(key);
-    CHK_TRUE(entry != model.end());
-
-    SizedBuf key_out, meta_out, value_out;
-    SizedBuf::Holder h_key(key_out);
-    SizedBuf::Holder h_meta(meta_out);
-    SizedBuf::Holder h_value(value_out);
-    uint64_t seq_num_out = 0;
-    CHK_Z(itr.get(&key_out, &seq_num_out, &meta_out, &value_out));
-    CHK_EQ(key, key_out.toString());
-    CHK_EQ(entry->second.seqNum, seq_num_out);
-    CHK_EQ(entry->second.meta, meta_out.toString());
-    CHK_EQ(entry->second.value, value_out.toString());
-
-    SizedBuf key_meta_out, meta_meta_out;
-    SizedBuf::Holder h_key_meta(key_meta_out);
-    SizedBuf::Holder h_meta_meta(meta_meta_out);
-    size_t value_size_out = 0;
-    CHK_Z(itr.getMeta(&key_meta_out, nullptr,
-                      &meta_meta_out, &value_size_out));
-    CHK_EQ(key, key_meta_out.toString());
-    CHK_EQ(entry->second.meta, meta_meta_out.toString());
-    CHK_EQ(entry->second.value.size(), value_size_out);
-    return 0;
-}
-
 // Iterate all keys forward and backward against `model`.
 static int verify_iteration(PackedBtreeStore& store, const Model& model) {
     StoreItr itr;
@@ -677,13 +738,16 @@ int iterator_test() {
     CHK_EQ(PackedBtreeStatus::NOT_INITIALIZED, itr.next().getValue());
     CHK_EQ(PackedBtreeStatus::NOT_INITIALIZED,
            itr.get(nullptr, nullptr, nullptr, nullptr).getValue());
-    CHK_EQ(PackedBtreeStatus::NOT_IMPLEMENTED,
+    CHK_EQ(PackedBtreeStatus::NOT_INITIALIZED, itr.seekSN(1).getValue());
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS,
+           itr.initSN(nullptr, 0, UINT64_MAX).getValue());
+    CHK_EQ(PackedBtreeStatus::NOT_OPENED,
            itr.initSN(&store, 0, UINT64_MAX).getValue());
 
     CHK_Z(store.open(FILE_NAME));
     CHK_Z(verify_iteration(store, Model()));
     CHK_Z(itr.init(&store, SizedBuf(), SizedBuf()));
-    CHK_EQ(PackedBtreeStatus::NOT_IMPLEMENTED, itr.seekSN(1).getValue());
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS, itr.seekSN(1).getValue());
 
     Model model;
     for (size_t ii = 0; ii < 1000; ii += 2) {
@@ -794,6 +858,256 @@ int iterator_read_failure_test() {
     CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
     CHK_Z(check_cursor(itr, model, make_key(999)));
     CHK_Z(itr.close());
+
+    // Same for the iteration by sequence number, where the sequence number
+    // of `make_key(ii)` is `ii + 1`.
+    num_failures = 0;
+    for (size_t ii = 0; ; ++ii) {
+        fops.readsBeforeFailure = ii;
+        s = itr.initSN(&store, 0, UINT64_MAX);
+        fops.readsBeforeFailure = SIZE_MAX;
+        if (s) break;
+        CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
+        CHK_EQ(PackedBtreeStatus::NOT_INITIALIZED,
+               itr.get(nullptr, nullptr, nullptr, nullptr).getValue());
+        num_failures++;
+    }
+    CHK_GTEQ(num_failures, (size_t)2);
+
+    // Also fail at each get, which reads the terminal node of the key tree
+    // only when the record is in another node than the previous one.
+    num_failures = 0;
+    size_t num_get_failures = 0;
+    for (size_t ii = 0; ii < 1000; ++ii) {
+        if (ii > 0) {
+            fops.readsBeforeFailure = 0;
+            s = itr.next();
+            fops.readsBeforeFailure = SIZE_MAX;
+            if (!s) {
+                CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
+                CHK_Z(check_cursor(itr, model, make_key(ii - 1)));
+                CHK_Z(itr.next());
+                num_failures++;
+            }
+        }
+        fops.readsBeforeFailure = 0;
+        s = itr.get(nullptr, nullptr, nullptr, nullptr);
+        fops.readsBeforeFailure = SIZE_MAX;
+        if (!s) {
+            CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
+            num_get_failures++;
+        }
+        CHK_Z(check_cursor(itr, model, make_key(ii)));
+    }
+    CHK_GT(num_failures, (size_t)0);
+    CHK_GT(num_get_failures, (size_t)1);
+    CHK_GT((size_t)1000 / 4, num_get_failures);
+
+    fops.readsBeforeFailure = 0;
+    s = itr.seekSN(11);
+    fops.readsBeforeFailure = SIZE_MAX;
+    CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
+    CHK_Z(check_cursor(itr, model, make_key(999)));
+    CHK_Z(itr.close());
+    return 0;
+}
+
+int seq_iterator_test() {
+    MemFileOps fops;
+    PackedBtreeStore store(make_options(fops, 256));
+    CHK_Z(store.open(FILE_NAME));
+    CHK_Z(verify_seq_lookup(store, Model()));
+
+    // Sequence numbers 10, 20, ..., 3000, in the reverse order of keys.
+    Model model;
+    for (size_t ii = 1; ii <= 300; ++ii) {
+        CHK_Z(set_model(store, model, make_key(1000 - ii),
+                        MetaValue{ii * 10, "m", std::to_string(ii)}));
+    }
+    // Not visible before commit.
+    CHK_Z(verify_seq_lookup(store, Model()));
+    CHK_Z(store.commit());
+    CHK_Z(verify_seq_tree(fops, store, model));
+    CHK_Z(verify_seq_lookup(store, model));
+
+    // Range and seek.
+    StoreItr itr;
+    CHK_Z(itr.initSN(&store, 1001, 2000));
+    CHK_Z(check_cursor(itr, model, make_key(1000 - 101)));
+    CHK_Z(itr.gotoEnd());
+    CHK_Z(check_cursor(itr, model, make_key(1000 - 200)));
+    CHK_Z(itr.gotoBegin());
+    CHK_Z(check_cursor(itr, model, make_key(1000 - 101)));
+    CHK_Z(itr.seekSN(1505));
+    CHK_Z(check_cursor(itr, model, make_key(1000 - 151)));
+    CHK_Z(itr.seekSN(1505, StoreItr::SMALLER));
+    CHK_Z(check_cursor(itr, model, make_key(1000 - 150)));
+    CHK_Z(itr.seekSN(1500));
+    CHK_Z(check_cursor(itr, model, make_key(1000 - 150)));
+    CHK_Z(itr.seekSN(5000));
+    CHK_Z(check_cursor(itr, model, make_key(1000 - 200)));
+    CHK_Z(itr.seekSN(0, StoreItr::SMALLER));
+    CHK_Z(check_cursor(itr, model, make_key(1000 - 101)));
+
+    // Not by key. The cursor stays.
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS,
+           itr.seek(SizedBuf(make_key(1))).getValue());
+    CHK_Z(check_cursor(itr, model, make_key(1000 - 101)));
+
+    CHK_Z(itr.initSN(&store, 1001, 1009));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           itr.get(nullptr, nullptr, nullptr, nullptr).getValue());
+    CHK_EQ(PackedBtreeStatus::OUT_OF_RANGE, itr.seekSN(1005).getValue());
+
+    // Snapshot of the last commit at `initSN()`.
+    CHK_Z(itr.initSN(&store, 0, UINT64_MAX));
+    CHK_Z(itr.seekSN(1500));
+    Model old_model = model;
+    for (size_t ii = 1; ii <= 300; ii += 3) {
+        CHK_Z(store.del(SizedBuf(make_key(1000 - ii))));
+        model.erase(make_key(1000 - ii));
+    }
+    for (size_t ii = 2; ii <= 300; ii += 3) {
+        CHK_Z(set_model(store, model, make_key(1000 - ii),
+                        MetaValue{0, "", "new"}));
+    }
+    CHK_Z(store.commit());
+    CHK_Z(verify_seq_tree(fops, store, model));
+    CHK_Z(verify_seq_lookup(store, model));
+    CHK_Z(check_cursor(itr, old_model, make_key(1000 - 150)));
+    CHK_Z(itr.next());
+    CHK_Z(check_cursor(itr, old_model, make_key(1000 - 151)));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           store.getSN(1510, nullptr, nullptr, nullptr).getValue());
+    CHK_Z(itr.next());
+    CHK_Z(check_cursor(itr, old_model, make_key(1000 - 152)));
+    CHK_EQ(PackedBtreeStatus::KEY_NOT_FOUND,
+           store.getSN(1520, nullptr, nullptr, nullptr).getValue());
+
+    // Switch to the iteration by key.
+    CHK_Z(itr.init(&store, SizedBuf(), SizedBuf()));
+    CHK_Z(check_cursor(itr, model, model.begin()->first));
+    CHK_EQ(PackedBtreeStatus::INVALID_PARAMETERS, itr.seekSN(1).getValue());
+    CHK_Z(itr.close());
+    CHK_EQ(PackedBtreeStatus::NOT_INITIALIZED, itr.seekSN(1).getValue());
+
+    CHK_Z(reopen(store));
+    CHK_Z(verify_seq_tree(fops, store, model));
+    CHK_Z(verify_seq_lookup(store, model));
+    return 0;
+}
+
+static std::string make_seq_value(uint64_t node_offset, uint64_t idx) {
+    uint8_t buf[18];
+    RwSerializer rws(buf, sizeof(buf));
+    rws.putUVar(node_offset);
+    rws.putUVar(idx);
+    return std::string(reinterpret_cast<char*>(buf), rws.pos());
+}
+
+// Replace the value of `seq_num` in the sequence number tree, whose root
+// should be a terminal node, by appending a new root and a marker.
+static int replace_seq_value(std::vector<uint8_t>& file,
+                             uint64_t marker_offset,
+                             uint64_t seq_num,
+                             const std::string& value)
+{
+    const uint8_t* marker = file.data() + marker_offset;
+    uint64_t last_seq_num = read_u64(marker + MARKER_SEQ_NUM_POS);
+    uint64_t key_root = read_u64(marker + MARKER_ROOTS_POS);
+    uint64_t seq_root = read_u64(marker + MARKER_ROOTS_POS + 8);
+
+    PackedBtreeNode node;
+    CHK_Z(decode_node(file, seq_root, node));
+    CHK_EQ(1, (int)node.getHeight());
+    uint8_t key_buf[9];
+    RwSerializer rws(key_buf, sizeof(key_buf));
+    rws.putUVar(seq_num);
+    SizedBuf value_buf(value);
+    CHK_Z(node.update(SizedBuf(rws.pos(), key_buf), 0, nullptr, &value_buf));
+    SizedBuf encoded;
+    CHK_Z(node.encode(encoded));
+
+    uint64_t new_root = file.size();
+    file.insert(file.end(), encoded.data, encoded.data + encoded.size);
+    uint64_t new_marker = (file.size() + MARKER_SIZE - 1) / MARKER_SIZE *
+                          MARKER_SIZE;
+    file.resize(new_marker + MARKER_SIZE);
+    write_marker(file, new_marker, PackedBtreeStore::MARKER_FORMAT_VERSION,
+                 last_seq_num, {key_root, new_root});
+    return 0;
+}
+
+int corrupted_seq_tree_test() {
+    MemFileOps fops;
+    PackedBtreeStore store(make_options(fops, 256));
+    CHK_Z(store.open(FILE_NAME));
+
+    // Big values, so that the key tree has more than one level, while the
+    // sequence number tree has its root only.
+    Model model;
+    for (size_t ii = 0; ii < 10; ++ii) {
+        CHK_Z(set_model(store, model, make_key(ii),
+                        MetaValue{0, "", std::string(100, 'a' + ii)}));
+    }
+    CHK_Z(store.commit());
+    uint64_t marker_offset = store.getLastMarkerOffset();
+    CHK_Z(store.close());
+
+    std::vector<uint8_t>& file = fops.files[FILE_NAME];
+    const std::vector<uint8_t> org_file = file;
+    uint64_t key_root = read_u64(file.data() + marker_offset +
+                                 MARKER_ROOTS_POS);
+    SeqTree seq_tree;
+    CHK_Z(read_seq_tree(file,
+                        read_u64(file.data() + marker_offset +
+                                 MARKER_ROOTS_POS + 8),
+                        seq_tree));
+    CHK_EQ((size_t)10, seq_tree.size());
+    Location loc_1 = seq_tree[1];
+    Location loc_2 = seq_tree[2];
+
+    // Broken values of sequence number 2.
+    std::vector<std::string> values = {
+        // The record of sequence number 1.
+        make_seq_value(loc_1.first, loc_1.second),
+        // Out of range index.
+        make_seq_value(loc_2.first, 200),
+        // Not a terminal node.
+        make_seq_value(key_root, 0),
+        // Trailing garbage.
+        make_seq_value(loc_2.first, loc_2.second) + "x",
+        // Truncated.
+        make_seq_value(loc_2.first, loc_2.second).substr(0, 2),
+    };
+    for (const std::string& value: values) {
+        file = org_file;
+        CHK_Z(replace_seq_value(file, marker_offset, 2, value));
+        CHK_Z(store.open(FILE_NAME));
+        CHK_GT(store.getLastMarkerOffset(), marker_offset);
+
+        CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
+               store.getSN(2, nullptr, nullptr, nullptr).getValue());
+        CHK_Z(store.getSN(1, nullptr, nullptr, nullptr));
+        CHK_Z(store.getSN(3, nullptr, nullptr, nullptr));
+
+        StoreItr itr;
+        CHK_Z(itr.initSN(&store, 0, UINT64_MAX));
+        CHK_Z(check_cursor(itr, model, make_key(0)));
+        CHK_Z(itr.next());
+        CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
+               itr.get(nullptr, nullptr, nullptr, nullptr).getValue());
+        size_t value_size = 0;
+        CHK_EQ(PackedBtreeStatus::CORRUPTED_NODE,
+               itr.getMeta(nullptr, nullptr, nullptr,
+                           &value_size).getValue());
+        CHK_Z(itr.prev());
+        CHK_Z(check_cursor(itr, model, make_key(0)));
+        CHK_Z(itr.seekSN(3));
+        CHK_Z(check_cursor(itr, model, make_key(2)));
+        CHK_Z(itr.close());
+        CHK_Z(store.close());
+    }
     return 0;
 }
 
@@ -1060,6 +1374,7 @@ int seq_tree_test() {
     CHK_Z(store.commit());
     SeqTree seq_tree_a;
     CHK_Z(verify_seq_tree(fops, store, model, &seq_tree_a));
+    CHK_Z(verify_seq_lookup(store, model));
     uint64_t seq_num_a = store.getLastSeqNum();
 
     // Overwrite, remove, remove and set again, and set twice. Nodes are
@@ -1090,6 +1405,7 @@ int seq_tree_test() {
 
     SeqTree seq_tree_b;
     CHK_Z(verify_seq_tree(fops, store, model, &seq_tree_b));
+    CHK_Z(verify_seq_lookup(store, model));
     size_t num_kept = 0;
     for (auto& entry: seq_tree_b) {
         auto prev = seq_tree_a.find(entry.first);
@@ -1109,12 +1425,14 @@ int seq_tree_test() {
 
     CHK_Z(reopen(store));
     CHK_Z(verify_seq_tree(fops, store, model));
+    CHK_Z(verify_seq_lookup(store, model));
 
     // Remove all.
     for (auto& entry: model) CHK_Z(store.del(SizedBuf(entry.first)));
     model.clear();
     CHK_Z(store.commit());
     CHK_Z(verify_seq_tree(fops, store, model));
+    CHK_Z(verify_seq_lookup(store, model));
     return 0;
 }
 
@@ -1139,6 +1457,7 @@ int seq_tree_option_test() {
     CHK_Z(store.commit());
     CHK_Z(verify_store(store, model));
     CHK_Z(verify_seq_tree(fops, store, model));
+    CHK_Z(verify_seq_lookup(store, model));
 
     // Not turned on by the option for an existing file.
     PackedBtreeStoreOptions opt_on = make_options(fops);
@@ -1151,6 +1470,7 @@ int seq_tree_option_test() {
     CHK_Z(store_on.commit());
     CHK_Z(verify_store(store_on, model));
     CHK_Z(verify_seq_tree(fops, store_on, model));
+    CHK_Z(verify_seq_lookup(store_on, model));
     CHK_Z(store_on.close());
     CHK_FALSE(store_on.hasSeqTree());
 
@@ -1170,6 +1490,7 @@ int seq_tree_option_test() {
     CHK_Z(store.open(FILE_NAME));
     CHK_TRUE(store.hasSeqTree());
     CHK_Z(verify_seq_tree(fops, store, model));
+    CHK_Z(verify_seq_lookup(store, model));
     CHK_Z(store.del(SizedBuf(make_key(0))));
     model.erase(make_key(0));
     CHK_Z(set_model(store, model, make_key(1), MetaValue{0, "", "v2"}));
@@ -1241,6 +1562,7 @@ int seq_tree_failure_test() {
             committed_model = model;
             CHK_Z(reopen(store));
             CHK_Z(verify_seq_tree(fops, store, committed_model));
+            CHK_Z(verify_seq_lookup(store, committed_model));
         }
         // Writes: key tree, sequence number tree, and the marker.
         // Reads: a path of the sequence number tree, at least.
@@ -1294,6 +1616,25 @@ int read_failure_test() {
         num_failures++;
     }
     CHK_GTEQ(num_failures, (size_t)2);
+
+    // Fail at each read of getSN: the sequence number tree, and then the
+    // terminal node of the key tree.
+    num_failures = 0;
+    for (size_t ii = 0; ; ++ii) {
+        fops.readsBeforeFailure = ii;
+        SizedBuf key_out;
+        PackedBtreeStatus s = store.getSN(251, &key_out, nullptr, nullptr);
+        SizedBuf::Holder h_key(key_out);
+        fops.readsBeforeFailure = SIZE_MAX;
+        if (s) {
+            CHK_EQ(key, key_out.toString());
+            break;
+        }
+        CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
+        CHK_EQ((size_t)0, key_out.size);
+        num_failures++;
+    }
+    CHK_GTEQ(num_failures, (size_t)2);
     return 0;
 }
 
@@ -1333,6 +1674,7 @@ int write_failure_test(bool use_seq_tree) {
                 CHK_Z(reopen(store));
                 CHK_Z(verify_store(store, committed_model));
                 CHK_Z(verify_seq_tree(fops, store, committed_model));
+                CHK_Z(verify_seq_lookup(store, committed_model));
                 break;
             }
             CHK_EQ(PackedBtreeStatus::FILE_IO_ERROR, s.getValue());
@@ -1410,6 +1752,7 @@ int sync_failure_test() {
     CHK_GT(store.getLastMarkerOffset(), marker_c);
     CHK_Z(verify_store(store, model_d));
     CHK_Z(verify_seq_tree(fops, store, model_d));
+    CHK_Z(verify_seq_lookup(store, model_d));
     return 0;
 }
 
@@ -1515,6 +1858,7 @@ int random_ops_test(bool use_seq_tree) {
             CHK_EQ(committed_seq_num, store.getLastSeqNum());
             CHK_Z(verify_store(store, committed_model));
             CHK_Z(verify_seq_tree(fops, store, committed_model));
+            CHK_Z(verify_seq_lookup(store, committed_model));
         }
     }
     CHK_GT(num_retries, (size_t)0);
@@ -1572,6 +1916,8 @@ int main(int argc, char** argv) {
     ts.doTest("multi level test", multi_level_test);
     ts.doTest("iterator test", iterator_test);
     ts.doTest("iterator read failure test", iterator_read_failure_test);
+    ts.doTest("seq iterator test", seq_iterator_test);
+    ts.doTest("corrupted seq tree test", corrupted_seq_tree_test);
     ts.doTest("big node test", big_node_test);
     ts.doTest("seq num test", seq_num_test);
     ts.doTest("backward scan test", backward_scan_test);

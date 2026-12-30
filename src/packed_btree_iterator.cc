@@ -367,7 +367,11 @@ static PackedBtree::Iterator::SeekOption to_tree_seek_opt(
            : PackedBtree::Iterator::SMALLER;
 }
 
-PackedBtreeStore::Iterator::Iterator() {}
+PackedBtreeStore::Iterator::Iterator()
+    : mode(NONE)
+    , store(nullptr)
+    , seqNodeOffset(PackedBtree::INVALID_OFFSET)
+    {}
 
 PackedBtreeStore::Iterator::~Iterator() {
     close();
@@ -380,17 +384,32 @@ PackedBtreeStatus PackedBtreeStore::Iterator::init(PackedBtreeStore* store,
     close();
     if (!store) return PackedBtreeStatus::INVALID_PARAMETERS;
     if (!store->isOpened()) return PackedBtreeStatus::NOT_OPENED;
-    return keyItr.init(store->trees[KEY_TREE].get(), start_key, end_key);
+    PackedBtreeStatus s =
+        keyItr.init(store->trees[KEY_TREE].get(), start_key, end_key);
+    if (!s) return s;
+    mode = BY_KEY;
+    return PackedBtreeStatus::OK;
 }
 
 PackedBtreeStatus PackedBtreeStore::Iterator::initSN(PackedBtreeStore* store,
                                                      uint64_t min_seq,
                                                      uint64_t max_seq)
 {
-    (void)store;
-    (void)min_seq;
-    (void)max_seq;
-    return PackedBtreeStatus::NOT_IMPLEMENTED;
+    close();
+    if (!store) return PackedBtreeStatus::INVALID_PARAMETERS;
+    if (!store->isOpened()) return PackedBtreeStatus::NOT_OPENED;
+    if (!store->hasSeqTree()) return PackedBtreeStatus::NO_SEQ_TREE;
+
+    uint8_t min_buf[MAX_UVAR_SIZE];
+    uint8_t max_buf[MAX_UVAR_SIZE];
+    PackedBtreeStatus s =
+        seqItr.init(store->trees[SEQ_TREE].get(),
+                    encodeSeqKey(min_seq, min_buf),
+                    encodeSeqKey(max_seq, max_buf));
+    if (!s) return s;
+    mode = BY_SEQ;
+    this->store = store;
+    return PackedBtreeStatus::OK;
 }
 
 PackedBtreeStatus PackedBtreeStore::Iterator::get(SizedBuf* key_out,
@@ -398,6 +417,10 @@ PackedBtreeStatus PackedBtreeStore::Iterator::get(SizedBuf* key_out,
                                                   SizedBuf* meta_out,
                                                   SizedBuf* value_out)
 {
+    if (mode == BY_SEQ) {
+        return getSeqRecord(key_out, seq_num_out, meta_out, value_out,
+                            nullptr);
+    }
     return keyItr.get(key_out, seq_num_out, meta_out, value_out);
 }
 
@@ -406,41 +429,85 @@ PackedBtreeStatus PackedBtreeStore::Iterator::getMeta(SizedBuf* key_out,
                                                       SizedBuf* meta_out,
                                                       size_t* value_size_out)
 {
+    if (mode == BY_SEQ) {
+        return getSeqRecord(key_out, seq_num_out, meta_out, nullptr,
+                            value_size_out);
+    }
     return keyItr.getMeta(key_out, seq_num_out, meta_out, value_size_out);
 }
 
 PackedBtreeStatus PackedBtreeStore::Iterator::prev() {
+    if (mode == BY_SEQ) return seqItr.prev();
     return keyItr.prev();
 }
 
 PackedBtreeStatus PackedBtreeStore::Iterator::next() {
+    if (mode == BY_SEQ) return seqItr.next();
     return keyItr.next();
 }
 
 PackedBtreeStatus PackedBtreeStore::Iterator::seek(const SizedBuf& key,
                                                    SeekOption opt)
 {
+    if (mode == BY_SEQ) return PackedBtreeStatus::INVALID_PARAMETERS;
     return keyItr.seek(key, to_tree_seek_opt(opt));
 }
 
 PackedBtreeStatus PackedBtreeStore::Iterator::seekSN(uint64_t seqnum,
                                                      SeekOption opt)
 {
-    (void)seqnum;
-    (void)opt;
-    return PackedBtreeStatus::NOT_IMPLEMENTED;
+    if (mode == BY_KEY) return PackedBtreeStatus::INVALID_PARAMETERS;
+    uint8_t buf[MAX_UVAR_SIZE];
+    return seqItr.seek(encodeSeqKey(seqnum, buf), to_tree_seek_opt(opt));
 }
 
 PackedBtreeStatus PackedBtreeStore::Iterator::gotoBegin() {
+    if (mode == BY_SEQ) return seqItr.gotoBegin();
     return keyItr.gotoBegin();
 }
 
 PackedBtreeStatus PackedBtreeStore::Iterator::gotoEnd() {
+    if (mode == BY_SEQ) return seqItr.gotoEnd();
     return keyItr.gotoEnd();
 }
 
 PackedBtreeStatus PackedBtreeStore::Iterator::close() {
-    return keyItr.close();
+    keyItr.close();
+    seqItr.close();
+    mode = NONE;
+    store = nullptr;
+    seqNodeOffset = PackedBtree::INVALID_OFFSET;
+    return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtreeStore::Iterator::getSeqRecord(
+    SizedBuf* key_out,
+    uint64_t* seq_num_out,
+    SizedBuf* meta_out,
+    SizedBuf* value_out,
+    size_t* value_size_out)
+{
+    SizedBuf seq_key, seq_value;
+    PackedBtreeStatus s = seqItr.get(&seq_key, nullptr, nullptr, &seq_value);
+    if (!s) return s;
+    SizedBuf::Holder h_seq_key(seq_key);
+    SizedBuf::Holder h_seq_value(seq_value);
+
+    size_t idx = 0;
+    s = store->readSeqRecord(seq_key, seq_value, seqNode, seqNodeOffset, idx);
+    if (!s) return s;
+
+    std::string key;
+    SizedBuf meta, value;
+    s = seqNode.getAt(idx, key_out ? &key : nullptr, seq_num_out,
+                      &meta, &value);
+    if (!s) return s;
+
+    if (key_out) key_out->alloc(key);
+    if (meta_out) meta_out->alloc(meta);
+    if (value_out) value_out->alloc(value);
+    if (value_size_out) *value_size_out = value.size;
+    return PackedBtreeStatus::OK;
 }
 
 } // namespace jungle

@@ -181,6 +181,23 @@ public:
                           SizedBuf* value_out);
 
     /**
+     * Find the record of the given sequence number in the last commit of
+     * the sequence number tree. Key, meta, and value are newly allocated,
+     * and the caller is responsible for freeing them.
+     *
+     * Returns `NO_SEQ_TREE` if the store does not have the sequence number
+     * tree, or `KEY_NOT_FOUND` if the sequence number does not exist.
+     *
+     * @param[out] key_out Can be `nullptr`.
+     * @param[out] meta_out Can be `nullptr`.
+     * @param[out] value_out Can be `nullptr`.
+     */
+    PackedBtreeStatus getSN(uint64_t seq_num,
+                            SizedBuf* key_out,
+                            SizedBuf* meta_out,
+                            SizedBuf* value_out);
+
+    /**
      * Commit the key tree, update and commit the sequence number tree,
      * sync the file, and append a marker that has the last sequence number
      * and their root offsets. Then sync the file again.
@@ -211,9 +228,11 @@ public:
     bool hasSeqTree() const { return trees.size() > SEQ_TREE; }
 
     /**
-     * Iterator over the last commit of the store, in key order, on the
-     * key tree. Same as `PackedBtree::Iterator`: it is a snapshot of the
-     * last commit at `init()`, and uncommitted changes are never seen.
+     * Iterator over the last commit of the store, in key order on the key
+     * tree (`init()`), or in sequence number order on the sequence number
+     * tree (`initSN()`). Same as `PackedBtree::Iterator`: it is a snapshot
+     * of the last commit of the tree at init, and uncommitted changes are
+     * never seen.
      *
      * The store should stay opened while the iterator is used, and the
      * iterator should be closed before the store is closed.
@@ -245,7 +264,12 @@ public:
                                const SizedBuf& end_key);
 
         /**
-         * Iteration by sequence number. Not implemented yet.
+         * Initialize the iterator over the sequence numbers in [`min_seq`,
+         * `max_seq`] of the last commit of the sequence number tree, and
+         * place the cursor at the first one.
+         *
+         * Returns `NOT_OPENED` if the store is not opened, or `NO_SEQ_TREE`
+         * if it does not have the sequence number tree.
          */
         PackedBtreeStatus initSN(PackedBtreeStore* store,
                                  uint64_t min_seq,
@@ -269,10 +293,14 @@ public:
 
         PackedBtreeStatus next();
 
+        /**
+         * Returns `INVALID_PARAMETERS` if initialized by `initSN()`.
+         */
         PackedBtreeStatus seek(const SizedBuf& key, SeekOption opt = GREATER);
 
         /**
-         * Seek by sequence number. Not implemented yet.
+         * Same as `seek()`, but by sequence number. Returns
+         * `INVALID_PARAMETERS` if initialized by `init()`.
          */
         PackedBtreeStatus seekSN(uint64_t seqnum, SeekOption opt = GREATER);
 
@@ -283,8 +311,38 @@ public:
         PackedBtreeStatus close();
 
     private:
-        // Iterator of the key tree.
+        enum Mode {
+            NONE,
+            BY_KEY,
+            BY_SEQ,
+        };
+
+        // The record that the entry of the sequence number tree at the
+        // cursor points to. Any output can be `nullptr`.
+        PackedBtreeStatus getSeqRecord(SizedBuf* key_out,
+                                       uint64_t* seq_num_out,
+                                       SizedBuf* meta_out,
+                                       SizedBuf* value_out,
+                                       size_t* value_size_out);
+
+        // Set by a successful `init()` or `initSN()`.
+        Mode mode;
+
+        // Iterator of the key tree, by `init()`.
         PackedBtree::Iterator keyItr;
+
+        // Iterator of the sequence number tree, by `initSN()`.
+        PackedBtree::Iterator seqItr;
+
+        // The store of `initSN()`, to read the records of `seqItr`.
+        PackedBtreeStore* store;
+
+        // The terminal node of the key tree that has the last record read
+        // by `getSeqRecord()`, and its offset. Records of consecutive
+        // sequence numbers are mostly in the same node, so it is not read
+        // again for them.
+        PackedBtreeNode seqNode;
+        uint64_t seqNodeOffset;
     };
 
 private:
@@ -308,6 +366,26 @@ private:
 
     static PackedBtreeStatus decodeMarker(const uint8_t* buf,
                                           Marker& marker_out);
+
+    // Max size of UVar.
+    static const size_t MAX_UVAR_SIZE = 9;
+
+    static SizedBuf encodeSeqKey(uint64_t seq_num,
+                                 uint8_t (&buf)[MAX_UVAR_SIZE]);
+
+    static std::string encodeSeqValue(uint64_t node_offset, size_t idx);
+
+    // Read the terminal node of the key tree that the given entry of the
+    // sequence number tree points to, into `node`, unless `node_offset`
+    // says it is already there. `node_offset` is updated accordingly.
+    //
+    // Returns `CORRUPTED_NODE` if the entry is broken, or does not point
+    // to the record of the same sequence number in a terminal node.
+    PackedBtreeStatus readSeqRecord(const SizedBuf& seq_key,
+                                    const SizedBuf& seq_value,
+                                    PackedBtreeNode& node,
+                                    uint64_t& node_offset,
+                                    size_t& idx_out);
 
     PackedBtreeStatus readFile(uint64_t offset, size_t size, void* buf);
 

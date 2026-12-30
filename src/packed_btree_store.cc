@@ -56,13 +56,10 @@ static uint64_t align_up(uint64_t offset) {
     return align_down(offset + PackedBtreeStore::MARKER_SIZE - 1);
 }
 
-// Max size of UVar.
-static const size_t MAX_UVAR_SIZE = 9;
-
 // Key of the sequence number tree: the sequence number in UVar. Since its
 // length comes first, keys are in the order of sequence numbers.
-static SizedBuf encode_seq_key(uint64_t seq_num,
-                               uint8_t (&buf)[MAX_UVAR_SIZE])
+SizedBuf PackedBtreeStore::encodeSeqKey(uint64_t seq_num,
+                                        uint8_t (&buf)[MAX_UVAR_SIZE])
 {
     RwSerializer rws(buf, MAX_UVAR_SIZE);
     rws.putUVar(seq_num);
@@ -71,7 +68,9 @@ static SizedBuf encode_seq_key(uint64_t seq_num,
 
 // Value of the sequence number tree: the offset of the terminal node and
 // the index of the record in the node, both in UVar.
-static std::string encode_seq_value(uint64_t node_offset, size_t idx) {
+std::string PackedBtreeStore::encodeSeqValue(uint64_t node_offset,
+                                             size_t idx)
+{
     uint8_t buf[MAX_UVAR_SIZE * 2];
     RwSerializer rws(buf, sizeof(buf));
     rws.putUVar(node_offset);
@@ -403,7 +402,7 @@ PackedBtreeStatus PackedBtreeStore::applySeqChanges() {
     PackedBtree& seq_tree = *trees[SEQ_TREE];
     for (auto& entry: pendingSeqChanges) {
         uint8_t buf[MAX_UVAR_SIZE];
-        SizedBuf seq_key = encode_seq_key(entry.first, buf);
+        SizedBuf seq_key = encodeSeqKey(entry.first, buf);
         PackedBtreeStatus s;
         if (entry.second.empty()) {
             s = seq_tree.remove(seq_key);
@@ -427,6 +426,78 @@ PackedBtreeStatus PackedBtreeStore::get(const SizedBuf& key,
     return trees[KEY_TREE]->get(key, seq_num_out, meta_out, value_out);
 }
 
+PackedBtreeStatus PackedBtreeStore::getSN(uint64_t seq_num,
+                                          SizedBuf* key_out,
+                                          SizedBuf* meta_out,
+                                          SizedBuf* value_out)
+{
+    if (!fHandle) return PackedBtreeStatus::NOT_OPENED;
+    if (!hasSeqTree()) return PackedBtreeStatus::NO_SEQ_TREE;
+
+    uint8_t buf[MAX_UVAR_SIZE];
+    SizedBuf seq_key = encodeSeqKey(seq_num, buf);
+    SizedBuf seq_value;
+    PackedBtreeStatus s =
+        trees[SEQ_TREE]->get(seq_key, nullptr, nullptr, &seq_value);
+    if (!s) return s;
+    SizedBuf::Holder h_seq_value(seq_value);
+
+    PackedBtreeNode node;
+    uint64_t node_offset = PackedBtree::INVALID_OFFSET;
+    size_t idx = 0;
+    s = readSeqRecord(seq_key, seq_value, node, node_offset, idx);
+    if (!s) return s;
+
+    std::string key;
+    SizedBuf meta, value;
+    s = node.getAt(idx, key_out ? &key : nullptr, nullptr, &meta, &value);
+    if (!s) return s;
+
+    if (key_out) key_out->alloc(key);
+    if (meta_out) meta_out->alloc(meta);
+    if (value_out) value_out->alloc(value);
+    return PackedBtreeStatus::OK;
+}
+
+PackedBtreeStatus PackedBtreeStore::readSeqRecord(const SizedBuf& seq_key,
+                                                  const SizedBuf& seq_value,
+                                                  PackedBtreeNode& node,
+                                                  uint64_t& node_offset,
+                                                  size_t& idx_out)
+{
+    Status s;
+    RwSerializer rws_key(seq_key);
+    uint64_t seq_num = rws_key.getUVar(s);
+    if (!s || rws_key.pos() != seq_key.size) {
+        return PackedBtreeStatus::CORRUPTED_NODE;
+    }
+
+    RwSerializer rws_value(seq_value);
+    uint64_t offset = rws_value.getUVar(s);
+    if (!s) return PackedBtreeStatus::CORRUPTED_NODE;
+    uint64_t idx = rws_value.getUVar(s);
+    if (!s || rws_value.pos() != seq_value.size) {
+        return PackedBtreeStatus::CORRUPTED_NODE;
+    }
+
+    if (offset != node_offset) {
+        // Not valid until the node is verified.
+        node_offset = PackedBtree::INVALID_OFFSET;
+        PackedBtreeStatus ps = treeFileOps->read(offset, node);
+        if (!ps) return ps;
+        if (node.getHeight() != 1) return PackedBtreeStatus::CORRUPTED_NODE;
+        node_offset = offset;
+    }
+
+    uint64_t rec_seq_num = 0;
+    if (!node.getAt(idx, nullptr, &rec_seq_num, nullptr, nullptr) ||
+        rec_seq_num != seq_num) {
+        return PackedBtreeStatus::CORRUPTED_NODE;
+    }
+    idx_out = idx;
+    return PackedBtreeStatus::OK;
+}
+
 PackedBtreeStatus PackedBtreeStore::commit() {
     if (!fHandle) return PackedBtreeStatus::NOT_OPENED;
 
@@ -439,7 +510,7 @@ PackedBtreeStatus PackedBtreeStore::commit() {
     keyCommittedSeqNum = lastSeqNum;
     for (auto& rec: new_records) {
         pendingSeqChanges[rec.seqNum] =
-            encode_seq_value(rec.nodeOffset, rec.idx);
+            encodeSeqValue(rec.nodeOffset, rec.idx);
     }
 
     // Then the sequence number tree, with the changes so far. If it fails,
