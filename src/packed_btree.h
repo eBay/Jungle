@@ -108,6 +108,19 @@ class PackedBtree {
 public:
     static const uint64_t INVALID_OFFSET = UINT64_MAX;
 
+    // Max size of a child offset in the value of a non-terminal node.
+    static const size_t MAX_OFFSET_SIZE = 8;
+
+    /**
+     * Encode a child offset into the value of a non-terminal node:
+     * big endian without leading zero bytes, so that offset 0 is an empty
+     * value.
+     *
+     * @param buf Buffer for the encoded offset, which the result refers to.
+     */
+    static SizedBuf encodeOffset(uint64_t offset,
+                                 uint8_t (&buf)[MAX_OFFSET_SIZE]);
+
     struct Header {
         Header() : rootOffset(INVALID_OFFSET) {}
 

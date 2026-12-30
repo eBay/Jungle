@@ -18,12 +18,8 @@ limitations under the License.
 
 namespace jungle {
 
-static const size_t MAX_OFFSET_SIZE = 8;
-
-// Child offset in the value of a non-terminal node: big endian without
-// leading zero bytes, so that offset 0 is an empty value.
-static SizedBuf encode_offset(uint64_t offset,
-                              uint8_t (&buf)[MAX_OFFSET_SIZE])
+SizedBuf PackedBtree::encodeOffset(uint64_t offset,
+                                   uint8_t (&buf)[MAX_OFFSET_SIZE])
 {
     size_t len = 0;
     for (uint64_t val = offset; val; val >>= 8) len++;
@@ -36,14 +32,14 @@ static SizedBuf encode_offset(uint64_t offset,
 // Offset of a child that has not been appended yet, set at commit.
 // The longest one, so that the node size is not underestimated.
 static SizedBuf unset_offset() {
-    static uint8_t buf[MAX_OFFSET_SIZE] = {
+    static uint8_t buf[PackedBtree::MAX_OFFSET_SIZE] = {
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
     };
-    return SizedBuf(MAX_OFFSET_SIZE, buf);
+    return SizedBuf(PackedBtree::MAX_OFFSET_SIZE, buf);
 }
 
 static bool decode_offset(const SizedBuf& value, uint64_t& offset_out) {
-    if (value.size > MAX_OFFSET_SIZE) return false;
+    if (value.size > PackedBtree::MAX_OFFSET_SIZE) return false;
     uint64_t offset = 0;
     for (size_t ii = 0; ii < value.size; ++ii) {
         offset = (offset << 8) | value.data[ii];
@@ -430,7 +426,7 @@ PackedBtreeStatus PackedBtree::commitNode(
         if (!s) return s;
 
         uint8_t buf[MAX_OFFSET_SIZE];
-        SizedBuf offset_buf = encode_offset(child_offset, buf);
+        SizedBuf offset_buf = encodeOffset(child_offset, buf);
         s = mem_node.node.update(SizedBuf(entry.first), 0,
                                  nullptr, &offset_buf);
         if (!s) return s;

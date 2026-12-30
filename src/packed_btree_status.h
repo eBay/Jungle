@@ -41,6 +41,7 @@ public:
         OUT_OF_RANGE            = -15,
         NOT_INITIALIZED         = -16,
         NO_SEQ_TREE             = -17,
+        ALREADY_COMMITTED       = -18,
 
         ERROR                   = -32768
     };
@@ -77,6 +78,7 @@ public:
         case OUT_OF_RANGE:          return "OUT_OF_RANGE";
         case NOT_INITIALIZED:       return "NOT_INITIALIZED";
         case NO_SEQ_TREE:           return "NO_SEQ_TREE";
+        case ALREADY_COMMITTED:     return "ALREADY_COMMITTED";
         case ERROR:                 return "ERROR";
         default:                    return "UNKNOWN";
         }

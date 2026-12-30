@@ -35,6 +35,11 @@ Packed B+tree is Jungle's own append-only B+tree. It is being developed as an al
   * [Store commit](#store-commit)
   * [Open](#open)
   * [Store iterator](#store-iterator)
+* [Builder](#builder)
+  * [Builder options](#builder-options)
+  * [Builder APIs](#builder-apis)
+  * [Packing nodes](#packing-nodes)
+  * [Builder commit](#builder-commit)
 * [Serialization helpers](#serialization-helpers)
 * [Source files](#source-files)
 
@@ -63,6 +68,7 @@ The work is being done in steps.
 | Iterator (`PackedBtree::Iterator`, `PackedBtreeStore::Iterator`): key order, on a snapshot of the last commit | Done |
 | Sequence number tree (`SEQ_TREE`): updated at commit | Done |
 | Iterator by sequence number | Done |
+| Builder (`PackedBtreeBuilder`): bottom-up build from sorted records | Done |
 | Integration with table files | Not started |
 
 
@@ -246,6 +252,7 @@ Status codes:
 | `OUT_OF_RANGE` | (Iterator) No more key to move to, or no key in the range. |
 | `NOT_INITIALIZED` | (Iterator) The iterator is not initialized. |
 | `NO_SEQ_TREE` | (Store) The store does not have the sequence number tree, for lookups by sequence number. |
+| `ALREADY_COMMITTED` | (Builder) `set()` after `commit()` has been called. |
 
 #### [Encode](#contents)
 
@@ -592,6 +599,75 @@ The store should stay opened while the iterator is used: the iterator should be 
 
 
 -----
+### [Builder](#contents)
+
+`PackedBtreeBuilder` builds a [store](#store) file from records sorted by key, bottom-up. Unlike `PackedBtreeStore::set()`, which traverses the tree and splits nodes, it packs records into nodes in the given order, and never reads a node back. The result is the same [file layout](#file-layout): nodes of the trees, the zero padding, and a single marker at the end, so that `PackedBtreeStore` opens it as it is.
+
+The API is the same as Jungle's `Builder` ([jungle_builder.h](../include/libjungle/jungle_builder.h)): `init()`, `set()`, `commit()`, and `close()`.
+
+`PackedBtreeBuilder` is not thread-safe.
+
+#### [Builder options](#contents)
+
+`PackedBtreeBuilder::init()` takes `PackedBtreeBuilderOptions`:
+
+| Option | Default | Description |
+|---|---|---|
+| `fileOps` | `nullptr` | Jungle `FileOps` to access the file. Not owned, should outlive the builder. |
+| `treeOptions` | `PackedBtreeOptions()` | Max node sizes of the trees. Its `fileOps` is ignored. The file should be opened by `PackedBtreeStore` with the same ones, so that a node is read at once. |
+| `useSeqTree` | `true` | Build the [sequence number tree](#sequence-number-tree). The file has two trees in its marker with it, or only the key tree otherwise. |
+
+#### [Builder APIs](#contents)
+
+| API | Description |
+|---|---|
+| `init(path, options)` | Create the file. An existing file is truncated, since its old markers after the new one would be taken as the last marker. Returns `INVALID_PARAMETERS` if `fileOps` is not given, or `ALREADY_OPENED` if already initialized. If it fails, the builder is not initialized. |
+| `set(key, seq_num, meta, value)` | Add a record. See below. If it fails, nothing is added, and it can be retried. |
+| `commit()` | See [Builder commit](#builder-commit). |
+| `close()` | Close the file. If not committed, the records are discarded and the file has no marker: `PackedBtreeStore::open()` returns `MARKER_NOT_FOUND`, or starts a new store if nothing has been appended yet. Also called by the destructor. |
+
+All APIs except `init()` return `NOT_OPENED` if the builder is not initialized. Errors from `FileOps` are returned as `FILE_IO_ERROR`.
+
+Rules of `set()`:
+
+* **Keys** should be given in increasing order, without duplicates. Otherwise, `INVALID_PARAMETERS` is returned. Empty key is valid as the first key. Key and meta are limited by the node ([Limits](#limits)).
+* **Sequence numbers** should be given explicitly.
+  * With the sequence number tree, they should be unique, but can be in any order. `0` is `INVALID_SEQNUM`, same as the store. Duplicates are found when they are sorted at commit, and `commit()` returns `INVALID_SEQNUM`.
+  * Without it, they are just written to the records, and can be anything, including duplicates and `0`.
+  * The biggest one becomes the last sequence number of the store, so that the store assigns bigger ones after that.
+* Once `commit()` is called, `set()` returns `ALREADY_COMMITTED`, even if the commit fails.
+
+#### [Packing nodes](#contents)
+
+The builder keeps a single node of each level being built in memory. Each record (or child entry) is inserted into the node, and if the [estimated size](#size-estimation) of the node exceeds the max node size of its kind, the entry is taken out, the node is encoded and appended, and a new node starts with the entry. Hence each node is as full as possible without exceeding the max node size, except:
+
+* A node always takes at least one entry, so that a record bigger than the max node size gets a node of its own.
+* A non-terminal node always takes at least two entries, so that each level has fewer nodes than the one below it, and the levels end up with a single root.
+* A node has at most `MAX_NUM_KEYS` entries.
+
+Since keys are inserted in order into an empty node, the estimated size is exact.
+
+For each terminal node of the key tree appended, the builder keeps its first key and offset. With the sequence number tree, it also keeps the location of each record (`RecordLocation`: sequence number, offset of the terminal node, and index in the node) in memory until commit. The offsets of the records in the node being built are set when the node is appended.
+
+Non-terminal nodes have the same entries as [Structure](#structure): the first key of each child as the separator key, and its offset. Since nodes are packed in key order, the separator key of each child is exactly its first key.
+
+#### [Builder commit](#contents)
+
+1. Append the last terminal node of the key tree. If the tree is empty, an empty node is appended as the root.
+2. Build the non-terminal nodes of the key tree: pack the entries of the nodes of each level into the nodes of the level above, from height 2, until a level has a single node, which is the root.
+3. With the sequence number tree, sort the record locations by sequence number, and build the tree in the same way: its terminal nodes with the [same entries as the store](#sequence-number-tree), and then the non-terminal nodes up to the root.
+4. `fsync()`, and write the zero padding and the marker at once, with the biggest sequence number and the root offsets.
+5. `fsync()`.
+
+If any step fails, `commit()` can be retried, and continues from the failed step:
+
+* A step that has succeeded (each tree, and writing the marker) is not done again.
+* Nodes appended by a failed tree are not referenced by anything, so the next write goes back to where the tree started, and overwrites them. Same as the store, a failed write is also overwritten by the next write.
+
+Hence a retried build results in the same file as the one without failure. Duplicate sequence numbers (`INVALID_SEQNUM`) fail every retry.
+
+
+-----
 ### [Serialization helpers](#contents)
 
 Encoding and decoding use the existing `RwSerializer` ([internal_helper.h](../src/internal_helper.h)), which got the following APIs for Packed B+tree:
@@ -616,8 +692,11 @@ Keys, metas, and values are not copied out by `RwSerializer::get()`. Instead, th
 | [src/packed_btree.h](../src/packed_btree.h), [src/packed_btree.cc](../src/packed_btree.cc) | `PackedBtree` and `PackedBtreeFileOps`. |
 | [src/packed_btree_iterator.cc](../src/packed_btree_iterator.cc) | `PackedBtree::Iterator` and `PackedBtreeStore::Iterator`. |
 | [src/packed_btree_store.h](../src/packed_btree_store.h), [src/packed_btree_store.cc](../src/packed_btree_store.cc) | `PackedBtreeStore`. |
+| [src/packed_btree_builder.h](../src/packed_btree_builder.h), [src/packed_btree_builder.cc](../src/packed_btree_builder.cc) | `PackedBtreeBuilder`. |
 | [src/packed_btree_status.h](../src/packed_btree_status.h) | `PackedBtreeStatus`. |
 | [tests/unit/packed_btree_node_test.cc](../tests/unit/packed_btree_node_test.cc) | Unit tests: byte-level format, basic and random operations against a model, lookups for readers and the writer, floor and first lookups, size estimation (exact without common prefix, and never underestimated), split, common prefix changes, corruption detection, decoding from a bigger buffer, height, node length, small/large node transition, and limits. |
 | [tests/unit/packed_btree_test.cc](../tests/unit/packed_btree_test.cc) | Unit tests with an in-memory `PackedBtreeFileOps`: empty tree, single node, a hand-built tree of height 3 (routing, dirty nodes kept in memory, commit cascade, old root snapshot), random operations against a model, readers seeing the last commit only (including after a failed commit), read and append failures at each step, corrupted non-terminal nodes, and split: ascending/descending/random inserts, cascading splits up to the root, split by update, records bigger than the max size, random operations with commit failures, and upsert (insert or update, lowering separator keys). After each commit, the tree is walked through the file to verify heights, that all keys of each child are within its separator key and the next one, node sizes, and all records. |
 | [tests/unit/packed_btree_iterator_test.cc](../tests/unit/packed_btree_iterator_test.cc) | Unit tests of `PackedBtree::Iterator` with an in-memory `PackedBtreeFileOps`: uninitialized and empty iterators, all combinations of ranges and seek keys on a single node (including the same results as `TableFile::Iterator`), forward and backward scans, seeks, and random moves against a model on a multi-level tree, empty terminal nodes (including an entire subtree), snapshot isolation from later modifications, commits, and reopen, read failures at each move with the cursor kept, and corrupted nodes. |
+| [tests/unit/packed_btree_mem_file_ops.h](../tests/unit/packed_btree_mem_file_ops.h) | In-memory Jungle `FileOps` with fault injection (failed reads, partial writes, and failed `fsync()`), shared by the store and builder tests. |
 | [tests/unit/packed_btree_store_test.cc](../tests/unit/packed_btree_store_test.cc) | Unit tests with an in-memory Jungle `FileOps` with fault injection (failed reads, partial writes, and failed `fsync()`): empty store, byte-level marker format, set/del/get, sequence number assignment (automatic and explicit, saved in the marker, lost if uncommitted), a multi-level tree across reopens, nodes bigger than the first read, backward scan over incomplete commits and corrupted markers, markers with an unknown version or a different number of trees, read failures at open and get, write and `fsync()` failures at each step of commit followed by a retry or a crash, random operations with commit failures and crashes, the sequence number tree walked through the file (pointing to the latest record of each key, unchanged records kept at their old locations, and write and read failures at each step of commit followed by modifications and a retry, and the option for new and existing files), the store iterator by key and by sequence number (ranges, seeks, snapshot across commits and reopen, and read failures at init, each move, and each get with the cursor kept), `getSN()` and the iteration by sequence number against a model (including read failures, and entries of the sequence number tree pointing to a wrong record, a non-terminal node, or an out-of-range index, or with a broken value), and a real file with `FileOpsPosix`. |
+| [tests/unit/packed_btree_builder_test.cc](../tests/unit/packed_btree_builder_test.cc) | Unit tests with the in-memory Jungle `FileOps`: API states, empty builds, builds of various sizes with and without the sequence number tree (each level walked through the file to verify heights, separator keys, max node sizes, and that each node is packed, and the sequence number tree pointing to each record, then the lookups and iterations of `PackedBtreeStore`), modifications by the store after the build, key order and sequence number rules (including duplicates found at commit), records and keys bigger than the max node size, `MAX_NUM_KEYS`, truncating an existing file, close without commit, write and `fsync()` failures at each step followed by a retry (resulting in the same file) or a crash, and a real file with `FileOpsPosix`. |

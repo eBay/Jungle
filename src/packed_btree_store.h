@@ -346,6 +346,9 @@ public:
     };
 
 private:
+    // Writes a file of the same format.
+    friend class PackedBtreeBuilder;
+
     class TreeFileOps;
 
     // Contents of a marker.
