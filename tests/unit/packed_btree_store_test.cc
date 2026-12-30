@@ -322,7 +322,8 @@ static int read_seq_tree(const std::vector<uint8_t>& file,
 }
 
 // The sequence number tree of the last marker should have all records in
-// `model`, each of which points to its record in the key tree.
+// `model`, each of which points to its record in the key tree. If the store
+// does not have it, the marker should have the key tree only.
 static int verify_seq_tree(MemFileOps& fops,
                            PackedBtreeStore& store,
                            const Model& model,
@@ -331,6 +332,13 @@ static int verify_seq_tree(MemFileOps& fops,
     const std::vector<uint8_t>& file = fops.files[FILE_NAME];
     uint64_t marker_offset = store.getLastMarkerOffset();
     CHK_GTEQ(file.size(), marker_offset + MARKER_SIZE);
+    size_t num_trees = file[marker_offset + MARKER_NUM_TREES_POS];
+    if (!store.hasSeqTree()) {
+        CHK_EQ((size_t)1, num_trees);
+        return 0;
+    }
+    CHK_EQ(PackedBtreeStore::MAX_NUM_TREES, num_trees);
+
     uint64_t seq_root = read_u64(file.data() + marker_offset +
                                  MARKER_ROOTS_POS + 8);
 
@@ -482,7 +490,7 @@ int marker_format_test() {
     CHK_EQ(crc32_8(marker + 8, MARKER_SIZE - 8, 0), crc);
     CHK_EQ((int)PackedBtreeStore::MARKER_FORMAT_VERSION, (int)marker[8]);
     CHK_EQ((uint64_t)1, read_u64(marker + MARKER_SEQ_NUM_POS));
-    CHK_EQ((int)PackedBtreeStore::NUM_TREES,
+    CHK_EQ((int)PackedBtreeStore::MAX_NUM_TREES,
            (int)marker[MARKER_NUM_TREES_POS]);
     // Roots of the key tree and the sequence number tree.
     CHK_EQ((uint64_t)0, read_u64(marker + MARKER_ROOTS_POS));
@@ -991,8 +999,9 @@ int invalid_marker_test() {
            store.open(FILE_NAME).getValue());
     CHK_FALSE(store.isOpened());
 
-    // Different number of trees.
-    write_marker(file, marker_offset, 0, 2, {root_offset});
+    // Invalid number of trees.
+    write_marker(file, marker_offset, 0, 2,
+                 {root_offset, seq_root_offset, seq_root_offset});
     CHK_EQ(PackedBtreeStatus::CORRUPTED_MARKER,
            store.open(FILE_NAME).getValue());
     write_marker(file, marker_offset, 0, 2, {});
@@ -1105,6 +1114,67 @@ int seq_tree_test() {
     for (auto& entry: model) CHK_Z(store.del(SizedBuf(entry.first)));
     model.clear();
     CHK_Z(store.commit());
+    CHK_Z(verify_seq_tree(fops, store, model));
+    return 0;
+}
+
+int seq_tree_option_test() {
+    MemFileOps fops;
+    PackedBtreeStoreOptions opt = make_options(fops);
+    CHK_TRUE(opt.useSeqTree);
+
+    // A new file without the sequence number tree.
+    opt.useSeqTree = false;
+    PackedBtreeStore store(opt);
+    CHK_FALSE(store.hasSeqTree());
+    CHK_Z(store.open(FILE_NAME));
+    CHK_FALSE(store.hasSeqTree());
+
+    Model model;
+    for (size_t ii = 0; ii < 100; ++ii) {
+        CHK_Z(set_model(store, model, make_key(ii), MetaValue{0, "", "v"}));
+    }
+    CHK_Z(store.del(SizedBuf(make_key(0))));
+    model.erase(make_key(0));
+    CHK_Z(store.commit());
+    CHK_Z(verify_store(store, model));
+    CHK_Z(verify_seq_tree(fops, store, model));
+
+    // Not turned on by the option for an existing file.
+    PackedBtreeStoreOptions opt_on = make_options(fops);
+    PackedBtreeStore store_on(opt_on);
+    CHK_Z(store.close());
+    CHK_Z(store_on.open(FILE_NAME));
+    CHK_FALSE(store_on.hasSeqTree());
+    CHK_Z(verify_store(store_on, model));
+    CHK_Z(set_model(store_on, model, make_key(1), MetaValue{0, "", "v2"}));
+    CHK_Z(store_on.commit());
+    CHK_Z(verify_store(store_on, model));
+    CHK_Z(verify_seq_tree(fops, store_on, model));
+    CHK_Z(store_on.close());
+    CHK_FALSE(store_on.hasSeqTree());
+
+    // A new file with the sequence number tree, which is forced on for the
+    // store without the option.
+    fops.files.clear();
+    model.clear();
+    CHK_Z(store_on.open(FILE_NAME));
+    CHK_TRUE(store_on.hasSeqTree());
+    for (size_t ii = 0; ii < 100; ++ii) {
+        CHK_Z(set_model(store_on, model, make_key(ii),
+                        MetaValue{0, "", "v"}));
+    }
+    CHK_Z(store_on.commit());
+    CHK_Z(store_on.close());
+
+    CHK_Z(store.open(FILE_NAME));
+    CHK_TRUE(store.hasSeqTree());
+    CHK_Z(verify_seq_tree(fops, store, model));
+    CHK_Z(store.del(SizedBuf(make_key(0))));
+    model.erase(make_key(0));
+    CHK_Z(set_model(store, model, make_key(1), MetaValue{0, "", "v2"}));
+    CHK_Z(store.commit());
+    CHK_Z(verify_store(store, model));
     CHK_Z(verify_seq_tree(fops, store, model));
     return 0;
 }
@@ -1227,9 +1297,10 @@ int read_failure_test() {
     return 0;
 }
 
-int write_failure_test() {
+int write_failure_test(bool use_seq_tree) {
     MemFileOps fops;
     PackedBtreeStoreOptions opt = make_options(fops, 256);
+    opt.useSeqTree = use_seq_tree;
     PackedBtreeStore store(opt);
     CHK_Z(store.open(FILE_NAME));
 
@@ -1342,9 +1413,10 @@ int sync_failure_test() {
     return 0;
 }
 
-int random_ops_test() {
+int random_ops_test(bool use_seq_tree) {
     MemFileOps fops;
     PackedBtreeStoreOptions opt = make_options(fops, 512);
+    opt.useSeqTree = use_seq_tree;
     PackedBtreeStore store(opt);
     CHK_Z(store.open(FILE_NAME));
 
@@ -1505,11 +1577,14 @@ int main(int argc, char** argv) {
     ts.doTest("backward scan test", backward_scan_test);
     ts.doTest("invalid marker test", invalid_marker_test);
     ts.doTest("seq tree test", seq_tree_test);
+    ts.doTest("seq tree option test", seq_tree_option_test);
     ts.doTest("seq tree failure test", seq_tree_failure_test);
     ts.doTest("read failure test", read_failure_test);
-    ts.doTest("write failure test", write_failure_test);
+    ts.doTest("write failure test", write_failure_test,
+              TestRange<bool>({true, false}));
     ts.doTest("sync failure test", sync_failure_test);
-    ts.doTest("random ops test", random_ops_test);
+    ts.doTest("random ops test", random_ops_test,
+              TestRange<bool>({true, false}));
     ts.doTest("posix file test", posix_file_test);
 
     return 0;

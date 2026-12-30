@@ -38,7 +38,7 @@ static const size_t MARKER_CRC_COVERAGE_START = 8;
 static const size_t MARKER_HEADER_SIZE = 18;
 
 static_assert(MARKER_HEADER_SIZE +
-                  PackedBtreeStore::NUM_TREES * sizeof(uint64_t) <=
+                  PackedBtreeStore::MAX_NUM_TREES * sizeof(uint64_t) <=
               PackedBtreeStore::MARKER_SIZE,
               "root offsets should fit in a marker");
 
@@ -124,7 +124,7 @@ PackedBtreeStatus PackedBtreeStore::decodeMarker(const uint8_t* buf,
     marker.lastSeqNum = rws.getU64(s);
 
     size_t num_trees = rws.getU8(s);
-    if (num_trees != NUM_TREES) {
+    if (num_trees == 0 || num_trees > MAX_NUM_TREES) {
         return PackedBtreeStatus::CORRUPTED_MARKER;
     }
 
@@ -204,11 +204,11 @@ PackedBtreeStore::~PackedBtreeStore() {
     close();
 }
 
-void PackedBtreeStore::createTrees() {
+void PackedBtreeStore::createTrees(size_t num_trees) {
     PackedBtreeOptions tree_opt = opt.treeOptions;
     tree_opt.fileOps = treeFileOps.get();
     trees.clear();
-    for (size_t ii = 0; ii < NUM_TREES; ++ii) {
+    for (size_t ii = 0; ii < num_trees; ++ii) {
         trees.emplace_back(new PackedBtree(tree_opt));
     }
 }
@@ -236,15 +236,19 @@ PackedBtreeStatus PackedBtreeStore::open(const std::string& path) {
     lastSeqNum = 0;
     keyCommittedSeqNum = 0;
     pendingSeqChanges.clear();
-    createTrees();
 
     // New file.
-    if (endOffset == 0) return PackedBtreeStatus::OK;
+    if (endOffset == 0) {
+        createTrees(opt.useSeqTree ? MAX_NUM_TREES : 1);
+        return PackedBtreeStatus::OK;
+    }
 
+    // The trees in the last marker, regardless of the option.
     uint64_t marker_offset = PackedBtree::INVALID_OFFSET;
     Marker marker;
     PackedBtreeStatus s = findLastMarker(marker_offset, marker);
-    for (size_t ii = 0; s && ii < NUM_TREES; ++ii) {
+    if (s) createTrees(marker.roots.size());
+    for (size_t ii = 0; s && ii < trees.size(); ++ii) {
         s = trees[ii]->open(marker.roots[ii]);
     }
     if (!s) {
@@ -389,7 +393,7 @@ PackedBtreeStatus PackedBtreeStore::del(const SizedBuf& key) {
 void PackedBtreeStore::removeSeqNum(uint64_t seq_num) {
     // A record committed to the key tree is in the sequence number tree,
     // or will be by the pending changes. Others have never been there.
-    if (seq_num && seq_num <= keyCommittedSeqNum) {
+    if (hasSeqTree() && seq_num && seq_num <= keyCommittedSeqNum) {
         pendingSeqChanges[seq_num].clear();
     }
 }
@@ -429,7 +433,8 @@ PackedBtreeStatus PackedBtreeStore::commit() {
     // The key tree first, to get the locations of the new records.
     std::vector<PackedBtree::RecordLocation> new_records;
     PackedBtreeStatus s =
-        trees[KEY_TREE]->commit(&new_records, keyCommittedSeqNum);
+        trees[KEY_TREE]->commit(hasSeqTree() ? &new_records : nullptr,
+                                keyCommittedSeqNum);
     if (!s) return s;
     keyCommittedSeqNum = lastSeqNum;
     for (auto& rec: new_records) {
@@ -439,11 +444,13 @@ PackedBtreeStatus PackedBtreeStore::commit() {
 
     // Then the sequence number tree, with the changes so far. If it fails,
     // the changes are applied again at the retry.
-    s = applySeqChanges();
-    if (!s) return s;
-    s = trees[SEQ_TREE]->commit();
-    if (!s) return s;
-    pendingSeqChanges.clear();
+    if (hasSeqTree()) {
+        s = applySeqChanges();
+        if (!s) return s;
+        s = trees[SEQ_TREE]->commit();
+        if (!s) return s;
+        pendingSeqChanges.clear();
+    }
 
     Marker marker;
     marker.lastSeqNum = lastSeqNum;

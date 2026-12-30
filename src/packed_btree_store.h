@@ -36,6 +36,7 @@ class FileHandle;
 struct PackedBtreeStoreOptions {
     PackedBtreeStoreOptions()
         : fileOps(nullptr)
+        , useSeqTree(true)
         {}
 
     // Jungle file operations to access the file.
@@ -45,17 +46,22 @@ struct PackedBtreeStoreOptions {
     // Options of each tree. `fileOps` in it is ignored, as the store
     // gives its own file operations to the trees.
     PackedBtreeOptions treeOptions;
+
+    // Maintain the sequence number tree. Applied only to a new file.
+    // An existing file follows the number of trees in its last marker.
+    bool useSeqTree;
 };
 
 /**
  * A file of Packed B+trees.
  *
- * The store has two trees in a single file:
+ * The store has up to two trees in a single file:
  *   - Key tree (`KEY_TREE`): records by key.
- *   - Sequence number tree (`SEQ_TREE`): the location of the record of each
- *     sequence number in the key tree. Its key is the sequence number in
- *     UVar, and its value is the offset of the terminal node and the
- *     index of the record in the node, both in UVar.
+ *   - Sequence number tree (`SEQ_TREE`), optional (`useSeqTree`): the
+ *     location of the record of each sequence number in the key tree.
+ *     Its key is the sequence number in UVar, and its value is the offset
+ *     of the terminal node and the index of the record in the node, both
+ *     in UVar.
  *
  * Only the key tree is modified by `set()` and `del()`, and the sequence
  * number tree is updated at commit: new records get their locations, and
@@ -96,7 +102,7 @@ public:
         KEY_TREE = 0,
         SEQ_TREE = 1,
     };
-    static const size_t NUM_TREES = 2;
+    static const size_t MAX_NUM_TREES = 2;
 
     PackedBtreeStore(const PackedBtreeStoreOptions& options);
 
@@ -105,14 +111,15 @@ public:
     /**
      * Open the file at the given path, creating it if it does not exist.
      *
-     * If the file is empty, the store starts with empty trees. Otherwise,
-     * the trees are opened from the last marker in the file. Anything after
-     * the last marker (e.g., an incomplete commit) is ignored, and left as
-     * it is.
+     * If the file is empty, the store starts with empty trees, with the
+     * sequence number tree if `useSeqTree` is set. Otherwise, the trees in
+     * the last marker in the file are opened, regardless of `useSeqTree`.
+     * Anything after the last marker (e.g., an incomplete commit) is
+     * ignored, and left as it is.
      *
      * Returns `MARKER_NOT_FOUND` if the file is not empty but has no marker,
      * `UNSUPPORTED_VERSION` if the last marker has an unknown format version,
-     * or `CORRUPTED_MARKER` if it has a different number of trees.
+     * or `CORRUPTED_MARKER` if it has no tree or more than `MAX_NUM_TREES`.
      * If it fails, the store is not opened.
      */
     PackedBtreeStatus open(const std::string& path);
@@ -197,6 +204,11 @@ public:
      * marker.
      */
     uint64_t getLastSeqNum() const { return lastSeqNum; }
+
+    /**
+     * True if the opened file has the sequence number tree.
+     */
+    bool hasSeqTree() const { return trees.size() > SEQ_TREE; }
 
     /**
      * Iterator over the last commit of the store, in key order, on the
@@ -307,7 +319,7 @@ private:
     PackedBtreeStatus findLastMarker(uint64_t& marker_offset_out,
                                      Marker& marker_out);
 
-    void createTrees();
+    void createTrees(size_t num_trees);
 
     void removeSeqNum(uint64_t seq_num);
 
